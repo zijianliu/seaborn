@@ -351,6 +351,44 @@ class _CategoricalPlotter(VectorPlotter):
 
         return mapping
 
+    def _get_element_properties(self, plot_kws, element, artist_cls=None):
+        """Extract and normalize properties for a specific plot element.
+
+        Parameters
+        ----------
+        plot_kws : dict
+            User-provided keyword arguments.
+        element : str
+            Element name (e.g., 'box', 'median', 'whisker').
+        artist_cls : matplotlib artist class, optional
+            Class to use for property normalization.
+
+        Returns
+        -------
+        dict
+            Normalized properties for the element.
+        """
+        if artist_cls is None:
+            artist_cls = mpl.lines.Line2D
+        return normalize_kwargs(plot_kws.pop(f"{element}props", {}), artist_cls)
+
+    def _get_main_color(self, sub_vars, color):
+        """Get the main color for the current data subset.
+
+        Parameters
+        ----------
+        sub_vars : dict
+            Current variable values.
+        color : matplotlib color
+            Default color when hue is not used.
+
+        Returns
+        -------
+        color
+            The color to use for this subset.
+        """
+        return self._hue_map(sub_vars["hue"]) if "hue" in sub_vars else color
+
     def _adjust_cat_axis(self, ax, axis):
         """Set ticks and limits for a categorical variable."""
         # Note: in theory, this could happen in _attach for all categorical axes
@@ -588,6 +626,48 @@ class _CategoricalPlotter(VectorPlotter):
         _draw_figure(ax.figure)
         self._configure_legend(ax, _scatter_legend_artist, plot_kws)
 
+    def _build_boxplot_props(self, fill, maincolor, linecolor, linewidth, props):
+        """Build property dictionaries for boxplot elements.
+
+        Parameters
+        ----------
+        fill : bool
+            Whether boxes are filled.
+        maincolor : color
+            Main color for unfilled boxes.
+        linecolor : color
+            Line color for filled boxes.
+        linewidth : float
+            Line width for all elements.
+        props : dict
+            Base properties for each element.
+
+        Returns
+        -------
+        tuple
+            (boxprops, medianprops, whiskerprops, flierprops, capprops)
+        """
+        if fill:
+            boxprops = {
+                "facecolor": maincolor, "edgecolor": linecolor, **props["box"]
+            }
+            medianprops = {"color": linecolor, **props["median"]}
+            whiskerprops = {"color": linecolor, **props["whisker"]}
+            flierprops = {"markeredgecolor": linecolor, **props["flier"]}
+            capprops = {"color": linecolor, **props["cap"]}
+        else:
+            boxprops = {"color": maincolor, **props["box"]}
+            medianprops = {"color": maincolor, **props["median"]}
+            whiskerprops = {"color": maincolor, **props["whisker"]}
+            flierprops = {"markeredgecolor": maincolor, **props["flier"]}
+            capprops = {"color": maincolor, **props["cap"]}
+
+        if linewidth is not None:
+            for prop_dict in [boxprops, medianprops, whiskerprops, capprops]:
+                prop_dict.setdefault("linewidth", linewidth)
+
+        return boxprops, medianprops, whiskerprops, flierprops, capprops
+
     def plot_boxes(
         self,
         width,
@@ -599,14 +679,11 @@ class _CategoricalPlotter(VectorPlotter):
         linecolor,
         linewidth,
         fliersize,
-        plot_kws,  # TODO rename user_kws?
+        plot_kws,
     ):
 
         iter_vars = ["hue"]
         value_var = {"x": "y", "y": "x"}[self.orient]
-
-        def get_props(element, artist=mpl.lines.Line2D):
-            return normalize_kwargs(plot_kws.pop(f"{element}props", {}), artist)
 
         if not fill and linewidth is None:
             linewidth = mpl.rcParams["lines.linewidth"]
@@ -615,11 +692,11 @@ class _CategoricalPlotter(VectorPlotter):
 
         box_artist = mpl.patches.Rectangle if fill else mpl.lines.Line2D
         props = {
-            "box": get_props("box", box_artist),
-            "median": get_props("median"),
-            "whisker": get_props("whisker"),
-            "flier": get_props("flier"),
-            "cap": get_props("cap"),
+            "box": self._get_element_properties(plot_kws, "box", box_artist),
+            "median": self._get_element_properties(plot_kws, "median"),
+            "whisker": self._get_element_properties(plot_kws, "whisker"),
+            "flier": self._get_element_properties(plot_kws, "flier"),
+            "cap": self._get_element_properties(plot_kws, "cap"),
         }
 
         props["median"].setdefault("solid_capstyle", "butt")
@@ -658,25 +735,9 @@ class _CategoricalPlotter(VectorPlotter):
 
             linear_orient_scale = getattr(ax, f"get_{self.orient}scale")() == "linear"
 
-            maincolor = self._hue_map(sub_vars["hue"]) if "hue" in sub_vars else color
-            if fill:
-                boxprops = {
-                    "facecolor": maincolor, "edgecolor": linecolor, **props["box"]
-                }
-                medianprops = {"color": linecolor, **props["median"]}
-                whiskerprops = {"color": linecolor, **props["whisker"]}
-                flierprops = {"markeredgecolor": linecolor, **props["flier"]}
-                capprops = {"color": linecolor, **props["cap"]}
-            else:
-                boxprops = {"color": maincolor, **props["box"]}
-                medianprops = {"color": maincolor, **props["median"]}
-                whiskerprops = {"color": maincolor, **props["whisker"]}
-                flierprops = {"markeredgecolor": maincolor, **props["flier"]}
-                capprops = {"color": maincolor, **props["cap"]}
-
-            if linewidth is not None:
-                for prop_dict in [boxprops, medianprops, whiskerprops, capprops]:
-                    prop_dict.setdefault("linewidth", linewidth)
+            maincolor = self._get_main_color(sub_vars, color)
+            boxprops, medianprops, whiskerprops, flierprops, capprops = \
+                self._build_boxplot_props(fill, maincolor, linecolor, linewidth, props)
 
             default_kws = dict(
                 bxpstats=stats.to_dict("records"),
@@ -924,6 +985,8 @@ class _CategoricalPlotter(VectorPlotter):
             else:
                 linewidth = mpl.rcParams["lines.linewidth"]
 
+        # Initialize inner box parameters (used by inner plotting methods)
+        box_width = whis_width = marker = None
         if inner is not None and inner.startswith("box"):
             box_width = inner_kws.pop("box_width", linewidth * 4.5)
             whis_width = inner_kws.pop("whis_width", box_width / 3)
@@ -1067,103 +1130,12 @@ class _CategoricalPlotter(VectorPlotter):
             if gap:
                 pos_dict["width"] *= (1 - gap)
 
-            # --- Plot the inner components
-            if inner is None:
-                continue
-
-            elif inner.startswith("point"):
-                pos = np.array([pos_dict[self.orient]] * len(obs))
-                if split:
-                    pos += (-1 if right_side else 1) * pos_dict["width"] / 2
-                x, y = (pos, obs) if self.orient == "x" else (obs, pos)
-                kws = {
-                    "color": linecolor,
-                    "edgecolor": linecolor,
-                    "s": (linewidth * 2) ** 2,
-                    "zorder": violin["kwargs"].get("zorder", 2) + 1,
-                    **inner_kws,
-                }
-                ax.scatter(invx(x), invy(y), **kws)
-
-            elif inner.startswith("stick"):
-                pos0 = np.interp(obs, data[value_var], data[self.orient] - offsets[0])
-                pos1 = np.interp(obs, data[value_var], data[self.orient] + offsets[1])
-                pos_pts = np.stack([inv_pos(pos0), inv_pos(pos1)])
-                val_pts = np.stack([inv_val(obs), inv_val(obs)])
-                segments = np.stack([pos_pts, val_pts]).transpose(2, 1, 0)
-                if self.orient == "y":
-                    segments = segments[:, :, ::-1]
-                kws = {
-                    "color": linecolor,
-                    "linewidth": linewidth / 2,
-                    **inner_kws,
-                }
-                lines = mpl.collections.LineCollection(segments, **kws)
-                ax.add_collection(lines, autolim=False)
-
-            elif inner.startswith("quart"):
-                stats = np.percentile(obs, [25, 50, 75])
-                pos0 = np.interp(stats, data[value_var], data[self.orient] - offsets[0])
-                pos1 = np.interp(stats, data[value_var], data[self.orient] + offsets[1])
-                pos_pts = np.stack([inv_pos(pos0), inv_pos(pos1)])
-                val_pts = np.stack([inv_val(stats), inv_val(stats)])
-                segments = np.stack([pos_pts, val_pts]).transpose(2, 0, 1)
-                if self.orient == "y":
-                    segments = segments[:, ::-1, :]
-                dashes = [(1.25, .75), (2.5, 1), (1.25, .75)]
-                for i, segment in enumerate(segments):
-                    kws = {
-                        "color": linecolor,
-                        "linewidth": linewidth,
-                        "dashes": dashes[i],
-                        **inner_kws,
-                    }
-                    ax.plot(*segment, **kws)
-
-            elif inner.startswith("box"):
-                stats = mpl.cbook.boxplot_stats(obs)[0]
-                pos = np.array(pos_dict[self.orient])
-                if split:
-                    pos += (-1 if right_side else 1) * pos_dict["width"] / 2
-                pos = [pos, pos], [pos, pos], [pos]
-                val = (
-                    [stats["whislo"], stats["whishi"]],
-                    [stats["q1"], stats["q3"]],
-                    [stats["med"]]
-                )
-                if self.orient == "x":
-                    (x0, x1, x2), (y0, y1, y2) = pos, val
-                else:
-                    (x0, x1, x2), (y0, y1, y2) = val, pos
-
-                if split:
-                    offset = (1 if right_side else -1) * box_width / 72 / 2
-                    dx, dy = (offset, 0) if self.orient == "x" else (0, -offset)
-                    trans = ax.transData + mpl.transforms.ScaledTranslation(
-                        dx, dy, ax.figure.dpi_scale_trans,
-                    )
-                else:
-                    trans = ax.transData
-                line_kws = {
-                    "color": linecolor,
-                    "transform": trans,
-                    **inner_kws,
-                    "linewidth": whis_width,
-                }
-                ax.plot(invx(x0), invy(y0), **line_kws)
-                line_kws["linewidth"] = box_width
-                ax.plot(invx(x1), invy(y1), **line_kws)
-                dot_kws = {
-                    "marker": marker,
-                    "markersize": box_width / 1.2,
-                    "markeredgewidth": box_width / 5,
-                    "transform": trans,
-                    **inner_kws,
-                    "markeredgecolor": "w",
-                    "markerfacecolor": "w",
-                    "color": linecolor,  # simplify tests
-                }
-                ax.plot(invx(x2), invy(y2), **dot_kws)
+            # Plot the inner components
+            self._plot_violin_inner(
+                ax, inner, obs, data, value_var, pos_dict, offsets,
+                inv_pos, inv_val, invx, invy, linecolor, linewidth,
+                inner_kws, split, right_side, box_width, whis_width, marker
+            )
 
         legend_artist = _get_patch_legend_artist(fill)
         common_kws = {**plot_kws, "linewidth": linewidth, "edgecolor": linecolor}
@@ -1330,6 +1302,180 @@ class _CategoricalPlotter(VectorPlotter):
 
         legend_artist = _get_patch_legend_artist(fill)
         self._configure_legend(ax, legend_artist, plot_kws)
+
+    def _plot_violin_inner(
+        self, ax, inner, obs, data, value_var, pos_dict, offsets,
+        inv_pos, inv_val, invx, invy, linecolor, linewidth,
+        inner_kws, split, right_side, box_width, whis_width, marker
+    ):
+        """Plot inner components of a violin plot.
+
+        Parameters
+        ----------
+        ax : matplotlib Axes
+            The axes to plot on.
+        inner : str
+            Type of inner plot (point, stick, quart, box, or None).
+        obs : array-like
+            Observations data.
+        data : DataFrame
+            Violin data with density information.
+        value_var : str
+            Variable name for values (x or y).
+        pos_dict : dict
+            Position information.
+        offsets : tuple
+            Offsets for violin width.
+        inv_pos, inv_val, invx, invy : callable
+            Inverse transform functions.
+        linecolor : color
+            Color for lines.
+        linewidth : float
+            Line width.
+        inner_kws : dict
+            Additional keyword arguments for inner plot.
+        split : bool
+            Whether violin is split.
+        right_side : int
+            1 if this is the right side of a split violin.
+        box_width, whis_width : float
+            Width parameters for box inner plot.
+        marker : str
+            Marker style for box inner plot.
+        """
+        if inner is None:
+            return
+
+        if inner.startswith("point"):
+            self._plot_violin_inner_points(
+                ax, obs, pos_dict, invx, invy, linecolor, linewidth,
+                inner_kws, split, right_side
+            )
+        elif inner.startswith("stick"):
+            self._plot_violin_inner_sticks(
+                ax, obs, data, value_var, offsets,
+                inv_pos, inv_val, linecolor, linewidth, inner_kws
+            )
+        elif inner.startswith("quart"):
+            self._plot_violin_inner_quartiles(
+                ax, obs, data, value_var, offsets,
+                inv_pos, inv_val, linecolor, linewidth, inner_kws
+            )
+        elif inner.startswith("box"):
+            self._plot_violin_inner_box(
+                ax, obs, pos_dict, invx, invy, linecolor,
+                inner_kws, split, right_side, box_width, whis_width, marker
+            )
+
+    def _plot_violin_inner_points(
+        self, ax, obs, pos_dict, invx, invy, linecolor, linewidth,
+        inner_kws, split, right_side
+    ):
+        """Plot individual points as inner violin component."""
+        pos = np.array([pos_dict[self.orient]] * len(obs))
+        if split:
+            pos += (-1 if right_side else 1) * pos_dict["width"] / 2
+        x, y = (pos, obs) if self.orient == "x" else (obs, pos)
+        kws = {
+            "color": linecolor,
+            "edgecolor": linecolor,
+            "s": (linewidth * 2) ** 2,
+            "zorder": inner_kws.get("zorder", 2) + 1,
+            **inner_kws,
+        }
+        ax.scatter(invx(x), invy(y), **kws)
+
+    def _plot_violin_inner_sticks(
+        self, ax, obs, data, value_var, offsets,
+        inv_pos, inv_val, linecolor, linewidth, inner_kws
+    ):
+        """Plot stick lines as inner violin component."""
+        pos0 = np.interp(obs, data[value_var], data[self.orient] - offsets[0])
+        pos1 = np.interp(obs, data[value_var], data[self.orient] + offsets[1])
+        pos_pts = np.stack([inv_pos(pos0), inv_pos(pos1)])
+        val_pts = np.stack([inv_val(obs), inv_val(obs)])
+        segments = np.stack([pos_pts, val_pts]).transpose(2, 1, 0)
+        if self.orient == "y":
+            segments = segments[:, :, ::-1]
+        kws = {
+            "color": linecolor,
+            "linewidth": linewidth / 2,
+            **inner_kws,
+        }
+        lines = mpl.collections.LineCollection(segments, **kws)
+        ax.add_collection(lines, autolim=False)
+
+    def _plot_violin_inner_quartiles(
+        self, ax, obs, data, value_var, offsets,
+        inv_pos, inv_val, linecolor, linewidth, inner_kws
+    ):
+        """Plot quartile lines as inner violin component."""
+        stats = np.percentile(obs, [25, 50, 75])
+        pos0 = np.interp(stats, data[value_var], data[self.orient] - offsets[0])
+        pos1 = np.interp(stats, data[value_var], data[self.orient] + offsets[1])
+        pos_pts = np.stack([inv_pos(pos0), inv_pos(pos1)])
+        val_pts = np.stack([inv_val(stats), inv_val(stats)])
+        segments = np.stack([pos_pts, val_pts]).transpose(2, 0, 1)
+        if self.orient == "y":
+            segments = segments[:, ::-1, :]
+        dashes = [(1.25, .75), (2.5, 1), (1.25, .75)]
+        for i, segment in enumerate(segments):
+            kws = {
+                "color": linecolor,
+                "linewidth": linewidth,
+                "dashes": dashes[i],
+                **inner_kws,
+            }
+            ax.plot(*segment, **kws)
+
+    def _plot_violin_inner_box(
+        self, ax, obs, pos_dict, invx, invy, linecolor,
+        inner_kws, split, right_side, box_width, whis_width, marker
+    ):
+        """Plot mini boxplot as inner violin component."""
+        stats = mpl.cbook.boxplot_stats(obs)[0]
+        pos = np.array(pos_dict[self.orient])
+        if split:
+            pos += (-1 if right_side else 1) * pos_dict["width"] / 2
+        pos = [pos, pos], [pos, pos], [pos]
+        val = (
+            [stats["whislo"], stats["whishi"]],
+            [stats["q1"], stats["q3"]],
+            [stats["med"]]
+        )
+        if self.orient == "x":
+            (x0, x1, x2), (y0, y1, y2) = pos, val
+        else:
+            (x0, x1, x2), (y0, y1, y2) = val, pos
+
+        if split:
+            offset = (1 if right_side else -1) * box_width / 72 / 2
+            dx, dy = (offset, 0) if self.orient == "x" else (0, -offset)
+            trans = ax.transData + mpl.transforms.ScaledTranslation(
+                dx, dy, ax.figure.dpi_scale_trans,
+            )
+        else:
+            trans = ax.transData
+        line_kws = {
+            "color": linecolor,
+            "transform": trans,
+            **inner_kws,
+            "linewidth": whis_width,
+        }
+        ax.plot(invx(x0), invy(y0), **line_kws)
+        line_kws["linewidth"] = box_width
+        ax.plot(invx(x1), invy(y1), **line_kws)
+        dot_kws = {
+            "marker": marker,
+            "markersize": box_width / 1.2,
+            "markeredgewidth": box_width / 5,
+            "transform": trans,
+            **inner_kws,
+            "markeredgecolor": "w",
+            "markerfacecolor": "w",
+            "color": linecolor,
+        }
+        ax.plot(invx(x2), invy(y2), **dot_kws)
 
     def plot_errorbars(self, ax, data, capsize, err_kws):
 
