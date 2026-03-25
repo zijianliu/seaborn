@@ -46,109 +46,11 @@ __all__ = [
 ]
 
 
-class _CategoricalPlotter(VectorPlotter):
-
-    wide_structure = {"x": "@columns", "y": "@values", "hue": "@columns"}
-    flat_structure = {"y": "@values"}
-
-    _legend_attributes = ["color"]
-
-    def __init__(
-        self,
-        data=None,
-        variables={},
-        order=None,
-        orient=None,
-        require_numeric=False,
-        color=None,
-        legend="auto",
-    ):
-
-        super().__init__(data=data, variables=variables)
-
-        # This method takes care of some bookkeeping that is necessary because the
-        # original categorical plots (prior to the 2021 refactor) had some rules that
-        # don't fit exactly into VectorPlotter logic. It may be wise to have a second
-        # round of refactoring that moves the logic deeper, but this will keep things
-        # relatively sensible for now.
-
-        # For wide data, orient determines assignment to x/y differently from the
-        # default VectorPlotter rules. If we do decide to make orient part of the
-        # _base variable assignment, we'll want to figure out how to express that.
-        if self.input_format == "wide" and orient in ["h", "y"]:
-            self.plot_data = self.plot_data.rename(columns={"x": "y", "y": "x"})
-            orig_variables = set(self.variables)
-            orig_x = self.variables.pop("x", None)
-            orig_y = self.variables.pop("y", None)
-            orig_x_type = self.var_types.pop("x", None)
-            orig_y_type = self.var_types.pop("y", None)
-            if "x" in orig_variables:
-                self.variables["y"] = orig_x
-                self.var_types["y"] = orig_x_type
-            if "y" in orig_variables:
-                self.variables["x"] = orig_y
-                self.var_types["x"] = orig_y_type
-
-        # Initially there was more special code for wide-form data where plots were
-        # multi-colored by default and then either palette or color could be used.
-        # We want to provide backwards compatibility for this behavior in a relatively
-        # simply way, so we delete the hue information when color is specified.
-        if (
-            self.input_format == "wide"
-            and "hue" in self.variables
-            and color is not None
-        ):
-            self.plot_data.drop("hue", axis=1)
-            self.variables.pop("hue")
-
-        # The concept of an "orientation" is important to the original categorical
-        # plots, but there's no provision for it in VectorPlotter, so we need it here.
-        # Note that it could be useful for the other functions in at least two ways
-        # (orienting a univariate distribution plot from long-form data and selecting
-        # the aggregation axis in lineplot), so we may want to eventually refactor it.
-        self.orient = infer_orient(
-            x=self.plot_data.get("x", None),
-            y=self.plot_data.get("y", None),
-            orient=orient,
-            require_numeric=False,
-        )
-
-        self.legend = legend
-
-        # Short-circuit in the case of an empty plot
-        if not self.has_xy_data:
-            return
-
-        # Categorical plots can be "univariate" in which case they get an anonymous
-        # category label on the opposite axis. Note: this duplicates code in the core
-        # scale_categorical function. We need to do it here because of the next line.
-        if self.orient not in self.variables:
-            self.variables[self.orient] = None
-            self.var_types[self.orient] = "categorical"
-            self.plot_data[self.orient] = ""
-
-        # Categorical variables have discrete levels that we need to track
-        cat_levels = categorical_order(self.plot_data[self.orient], order)
-        self.var_levels[self.orient] = cat_levels
+class _BackwardCompatibilityMixin:
+    """Mixin class providing backward compatibility methods for categorical plots."""
 
     def _hue_backcompat(self, color, palette, hue_order, force_hue=False):
-        """Implement backwards compatibility for hue parametrization.
-
-        Note: the force_hue parameter is used so that functions can be shown to
-        pass existing tests during refactoring and then tested for new behavior.
-        It can be removed after completion of the work.
-
-        """
-        # The original categorical functions applied a palette to the categorical axis
-        # by default. We want to require an explicit hue mapping, to be more consistent
-        # with how things work elsewhere now. I don't think there's any good way to
-        # do this gently -- because it's triggered by the default value of hue=None,
-        # users would always get a warning, unless we introduce some sentinel "default"
-        # argument for this change. That's possible, but asking users to set `hue=None`
-        # on every call is annoying.
-        # We are keeping the logic for implementing the old behavior in with the current
-        # system so that (a) we can punt on that decision and (b) we can ensure that
-        # refactored code passes old tests.
+        """Implement backwards compatibility for hue parametrization."""
         default_behavior = color is None or palette is not None
         if force_hue and "hue" not in self.variables and default_behavior:
             self._redundant_hue = True
@@ -157,11 +59,8 @@ class _CategoricalPlotter(VectorPlotter):
             self.var_types["hue"] = "categorical"
             hue_order = self.var_levels[self.orient]
 
-            # Because we convert the categorical axis variable to string,
-            # we need to update a dictionary palette too
             if isinstance(palette, dict):
                 palette = {str(k): v for k, v in palette.items()}
-
         else:
             if "hue" in self.variables:
                 redundant = (self.plot_data["hue"] == self.plot_data[self.orient]).all()
@@ -169,9 +68,6 @@ class _CategoricalPlotter(VectorPlotter):
                 redundant = False
             self._redundant_hue = redundant
 
-        # Previously, categorical plots had a trick where color= could seed the palette.
-        # Because that's an explicit parameterization, we are going to give it one
-        # release cycle with a warning before removing.
         if "hue" in self.variables and palette is None and color is not None:
             if not isinstance(color, str):
                 color = mpl.colors.to_hex(color)
@@ -309,7 +205,12 @@ class _CategoricalPlotter(VectorPlotter):
 
         return width_method
 
-    def _complement_color(self, color, base_color, hue_map):
+
+class _ColorProcessor:
+    """Helper class for color processing in categorical plots."""
+
+    @staticmethod
+    def complement_color(color, base_color, hue_map):
         """Allow a color to be set automatically using a basis of comparison."""
         if color == "gray":
             msg = (
@@ -334,6 +235,144 @@ class _CategoricalPlotter(VectorPlotter):
         light_vals = [rgb_to_hls(*rgb[:3])[1] for rgb in unique_colors]
         lum = min(light_vals) * .6
         return (lum, lum, lum)
+
+
+class _PositionCalculator:
+    """Helper class for position calculations in categorical plots."""
+
+    def __init__(self, orient, var_types, comp_data, native_width):
+        self.orient = orient
+        self.var_types = var_types
+        self.comp_data = comp_data
+        self._native_width = native_width
+
+    @staticmethod
+    def compute_native_width(orient, var_types, comp_data):
+        """Return unit of width separating categories on native numeric scale."""
+        if var_types[orient] == "categorical":
+            return 1
+
+        unique_values = np.unique(comp_data[orient])
+        if len(unique_values) > 1:
+            native_width = np.nanmin(np.diff(unique_values))
+        else:
+            native_width = 1
+        return native_width
+
+    def compute_nested_offsets(self, width, dodge, hue_levels):
+        """Return offsets for each hue level for dodged plots."""
+        offsets = None
+        if hue_levels is not None:
+            n_levels = len(hue_levels)
+            if dodge:
+                each_width = width / n_levels
+                offsets = np.linspace(0, width - each_width, n_levels)
+                offsets -= offsets.mean()
+            else:
+                offsets = np.zeros(n_levels)
+        return offsets
+
+    def apply_dodge(self, keys, data, hue_levels, orient):
+        """Apply a dodge transform to coordinates in place."""
+        if hue_levels is None:
+            return
+        hue_idx = hue_levels.index(keys["hue"])
+        n = len(hue_levels)
+        data["width"] /= n
+
+        full_width = data["width"] * n
+        offset = data["width"] * hue_idx + data["width"] / 2 - full_width / 2
+        data[orient] += offset
+
+
+class _CategoricalPlotter(VectorPlotter, _BackwardCompatibilityMixin):
+
+    wide_structure = {"x": "@columns", "y": "@values", "hue": "@columns"}
+    flat_structure = {"y": "@values"}
+
+    _legend_attributes = ["color"]
+
+    def __init__(
+        self,
+        data=None,
+        variables={},
+        order=None,
+        orient=None,
+        require_numeric=False,
+        color=None,
+        legend="auto",
+    ):
+
+        super().__init__(data=data, variables=variables)
+
+        # This method takes care of some bookkeeping that is necessary because the
+        # original categorical plots (prior to the 2021 refactor) had some rules that
+        # don't fit exactly into VectorPlotter logic. It may be wise to have a second
+        # round of refactoring that moves the logic deeper, but this will keep things
+        # relatively sensible for now.
+
+        # For wide data, orient determines assignment to x/y differently from the
+        # default VectorPlotter rules. If we do decide to make orient part of the
+        # _base variable assignment, we'll want to figure out how to express that.
+        if self.input_format == "wide" and orient in ["h", "y"]:
+            self.plot_data = self.plot_data.rename(columns={"x": "y", "y": "x"})
+            orig_variables = set(self.variables)
+            orig_x = self.variables.pop("x", None)
+            orig_y = self.variables.pop("y", None)
+            orig_x_type = self.var_types.pop("x", None)
+            orig_y_type = self.var_types.pop("y", None)
+            if "x" in orig_variables:
+                self.variables["y"] = orig_x
+                self.var_types["y"] = orig_x_type
+            if "y" in orig_variables:
+                self.variables["x"] = orig_y
+                self.var_types["x"] = orig_y_type
+
+        # Initially there was more special code for wide-form data where plots were
+        # multi-colored by default and then either palette or color could be used.
+        # We want to provide backwards compatibility for this behavior in a relatively
+        # simply way, so we delete the hue information when color is specified.
+        if (
+            self.input_format == "wide"
+            and "hue" in self.variables
+            and color is not None
+        ):
+            self.plot_data.drop("hue", axis=1)
+            self.variables.pop("hue")
+
+        # The concept of an "orientation" is important to the original categorical
+        # plots, but there's no provision for it in VectorPlotter, so we need it here.
+        # Note that it could be useful for the other functions in at least two ways
+        # (orienting a univariate distribution plot from long-form data and selecting
+        # the aggregation axis in lineplot), so we may want to eventually refactor it.
+        self.orient = infer_orient(
+            x=self.plot_data.get("x", None),
+            y=self.plot_data.get("y", None),
+            orient=orient,
+            require_numeric=False,
+        )
+
+        self.legend = legend
+
+        # Short-circuit in the case of an empty plot
+        if not self.has_xy_data:
+            return
+
+        # Categorical plots can be "univariate" in which case they get an anonymous
+        # category label on the opposite axis. Note: this duplicates code in the core
+        # scale_categorical function. We need to do it here because of the next line.
+        if self.orient not in self.variables:
+            self.variables[self.orient] = None
+            self.var_types[self.orient] = "categorical"
+            self.plot_data[self.orient] = ""
+
+        # Categorical variables have discrete levels that we need to track
+        cat_levels = categorical_order(self.plot_data[self.orient], order)
+        self.var_levels[self.orient] = cat_levels
+
+    def _complement_color(self, color, base_color, hue_map):
+        """Allow a color to be set automatically using a basis of comparison."""
+        return _ColorProcessor.complement_color(color, base_color, hue_map)
 
     def _map_prop_with_hue(self, name, value, fallback, plot_kws):
         """Support pointplot behavior of modifying the marker/linestyle with hue."""
@@ -394,17 +433,10 @@ class _CategoricalPlotter(VectorPlotter):
     def _dodge(self, keys, data):
         """Apply a dodge transform to coordinates in place."""
         if "hue" not in self.variables:
-            # Short-circuit if hue variable was not assigned
-            # We could potentially warn when hue=None, dodge=True, user may be confused
-            # But I think it's fine to just treat it as a no-op.
             return
-        hue_idx = self._hue_map.levels.index(keys["hue"])
-        n = len(self._hue_map.levels)
-        data["width"] /= n
-
-        full_width = data["width"] * n
-        offset = data["width"] * hue_idx + data["width"] / 2 - full_width / 2
-        data[self.orient] += offset
+        _PositionCalculator(
+            self.orient, self.var_types, self.comp_data, self._native_width
+        ).apply_dodge(keys, data, self._hue_map.levels, self.orient)
 
     def _invert_scale(self, ax, data, vars=("x", "y")):
         """Undo scaling after computation so data are plotted correctly."""
@@ -432,30 +464,42 @@ class _CategoricalPlotter(VectorPlotter):
     @property
     def _native_width(self):
         """Return unit of width separating categories on native numeric scale."""
-        # Categorical data always have a unit width
-        if self.var_types[self.orient] == "categorical":
-            return 1
-
-        # Otherwise, define the width as the smallest space between observations
-        unique_values = np.unique(self.comp_data[self.orient])
-        if len(unique_values) > 1:
-            native_width = np.nanmin(np.diff(unique_values))
-        else:
-            native_width = 1
-        return native_width
+        return _PositionCalculator.compute_native_width(
+            self.orient, self.var_types, self.comp_data
+        )
 
     def _nested_offsets(self, width, dodge):
         """Return offsets for each hue level for dodged plots."""
-        offsets = None
-        if "hue" in self.variables and self._hue_map.levels is not None:
-            n_levels = len(self._hue_map.levels)
-            if dodge:
-                each_width = width / n_levels
-                offsets = np.linspace(0, width - each_width, n_levels)
-                offsets -= offsets.mean()
-            else:
-                offsets = np.zeros(n_levels)
-        return offsets
+        hue_levels = self._hue_map.levels if "hue" in self.variables else None
+        return _PositionCalculator(
+            self.orient, self.var_types, self.comp_data, self._native_width
+        ).compute_nested_offsets(width, dodge, hue_levels)
+
+    def _get_scatter_color(self, sub_vars, color):
+        """Get the appropriate color for scatter plot points."""
+        if "hue" in self.variables:
+            return self._hue_map(sub_vars["hue"])
+        return color
+
+    def _apply_position_offset(self, sub_data, offsets):
+        """Apply dodge offset to position data."""
+        if offsets is not None and len(offsets) > 0 and (offsets != 0).any():
+            return offsets[sub_data["hue"].map(self._hue_map.levels.index)]
+        return 0
+
+    def _prepare_position_data(self, width, dodge, gap=None):
+        """Prepare common position data for plotting."""
+        offsets = self._nested_offsets(width, dodge)
+        iter_vars = [self.orient]
+        if dodge:
+            iter_vars.append("hue")
+        return offsets, iter_vars
+
+    def _get_main_color(self, sub_vars, color, fill=True):
+        """Get the main color for plot elements."""
+        if "hue" in sub_vars:
+            return self._hue_map(sub_vars["hue"])
+        return color
 
     # Note that the plotting methods here aim (in most cases) to produce the
     # exact same artists as the original (pre 0.12) version of the code, so
@@ -472,23 +516,12 @@ class _CategoricalPlotter(VectorPlotter):
     ):
 
         width = .8 * self._native_width
-        offsets = self._nested_offsets(width, dodge)
+        offsets, iter_vars = self._prepare_position_data(width, dodge)
 
-        if jitter is True:
-            jlim = 0.1
-        else:
-            jlim = float(jitter)
-        if "hue" in self.variables and dodge and self._hue_map.levels is not None:
-            jlim /= len(self._hue_map.levels)
-        jlim *= self._native_width
+        jlim = self._compute_jitter_limit(jitter, dodge)
         jitterer = partial(np.random.uniform, low=-jlim, high=+jlim)
 
-        iter_vars = [self.orient]
-        if dodge:
-            iter_vars.append("hue")
-
         ax = self.ax
-        dodge_move = jitter_move = 0
 
         if "marker" in plot_kws and not MarkerStyle(plot_kws["marker"]).is_filled():
             plot_kws.pop("edgecolor", None)
@@ -499,13 +532,10 @@ class _CategoricalPlotter(VectorPlotter):
 
             ax = self._get_axes(sub_vars)
 
-            if offsets is not None and (offsets != 0).any():
-                dodge_move = offsets[sub_data["hue"].map(self._hue_map.levels.index)]
-
+            dodge_move = self._apply_position_offset(sub_data, offsets)
             jitter_move = jitterer(size=len(sub_data)) if len(sub_data) > 1 else 0
 
-            adjusted_data = sub_data[self.orient] + dodge_move + jitter_move
-            sub_data[self.orient] = adjusted_data
+            sub_data[self.orient] = sub_data[self.orient] + dodge_move + jitter_move
             self._invert_scale(ax, sub_data)
 
             points = ax.scatter(sub_data["x"], sub_data["y"], color=color, **plot_kws)
@@ -513,6 +543,16 @@ class _CategoricalPlotter(VectorPlotter):
                 points.set_facecolors(self._hue_map(sub_data["hue"]))
 
         self._configure_legend(ax, _scatter_legend_artist, common_kws=plot_kws)
+
+    def _compute_jitter_limit(self, jitter, dodge):
+        """Compute the jitter limit for strip plots."""
+        if jitter is True:
+            jlim = 0.1
+        else:
+            jlim = float(jitter)
+        if "hue" in self.variables and dodge and self._hue_map.levels is not None:
+            jlim /= len(self._hue_map.levels)
+        return jlim * self._native_width
 
     def plot_swarms(
         self,
@@ -523,15 +563,10 @@ class _CategoricalPlotter(VectorPlotter):
     ):
 
         width = .8 * self._native_width
-        offsets = self._nested_offsets(width, dodge)
-
-        iter_vars = [self.orient]
-        if dodge:
-            iter_vars.append("hue")
+        offsets, iter_vars = self._prepare_position_data(width, dodge)
 
         ax = self.ax
         point_collections = {}
-        dodge_move = 0
 
         if "marker" in plot_kws and not MarkerStyle(plot_kws["marker"]).is_filled():
             plot_kws.pop("edgecolor", None)
@@ -542,8 +577,7 @@ class _CategoricalPlotter(VectorPlotter):
 
             ax = self._get_axes(sub_vars)
 
-            if offsets is not None:
-                dodge_move = offsets[sub_data["hue"].map(self._hue_map.levels.index)]
+            dodge_move = self._apply_position_offset(sub_data, offsets)
 
             if not sub_data.empty:
                 sub_data[self.orient] = sub_data[self.orient] + dodge_move
@@ -557,6 +591,12 @@ class _CategoricalPlotter(VectorPlotter):
             if not sub_data.empty:
                 point_collections[(ax, sub_data[self.orient].iloc[0])] = points
 
+        self._apply_beeswarm_transform(point_collections, width, warn_thresh)
+        _draw_figure(ax.figure)
+        self._configure_legend(ax, _scatter_legend_artist, plot_kws)
+
+    def _apply_beeswarm_transform(self, point_collections, width, warn_thresh):
+        """Apply beeswarm transformation to point collections."""
         beeswarm = Beeswarm(width=width, orient=self.orient, warn_thresh=warn_thresh)
         for (ax, center), points in point_collections.items():
             if points.get_offsets().shape[0] > 1:
@@ -572,10 +612,6 @@ class _CategoricalPlotter(VectorPlotter):
                         scalex = ax.get_autoscalex_on()
                         scaley = False
 
-                    # This prevents us from undoing the nice categorical axis limits
-                    # set in _adjust_cat_axis, because that method currently leave
-                    # the autoscale flag in its original setting. It may be better
-                    # to disable autoscaling there to avoid needing to do this.
                     fixed_scale = self.var_types[self.orient] == "categorical"
                     ax.update_datalim(points.get_datalim(ax.transData))
                     if not fixed_scale and (scalex or scaley):
@@ -585,33 +621,13 @@ class _CategoricalPlotter(VectorPlotter):
 
                 points.draw = draw.__get__(points)
 
-        _draw_figure(ax.figure)
-        self._configure_legend(ax, _scatter_legend_artist, plot_kws)
-
-    def plot_boxes(
-        self,
-        width,
-        dodge,
-        gap,
-        fill,
-        whis,
-        color,
-        linecolor,
-        linewidth,
-        fliersize,
-        plot_kws,  # TODO rename user_kws?
-    ):
-
-        iter_vars = ["hue"]
-        value_var = {"x": "y", "y": "x"}[self.orient]
-
+    def _prepare_box_props(self, fill, color, linecolor, linewidth, fliersize, plot_kws):
+        """Prepare box plot properties."""
         def get_props(element, artist=mpl.lines.Line2D):
             return normalize_kwargs(plot_kws.pop(f"{element}props", {}), artist)
 
         if not fill and linewidth is None:
             linewidth = mpl.rcParams["lines.linewidth"]
-        bootstrap = plot_kws.pop("bootstrap", mpl.rcParams["boxplot.bootstrap"])
-        plot_kws.setdefault("shownotches", plot_kws.pop("notch", False))
 
         box_artist = mpl.patches.Rectangle if fill else mpl.lines.Line2D
         props = {
@@ -625,6 +641,54 @@ class _CategoricalPlotter(VectorPlotter):
         props["median"].setdefault("solid_capstyle", "butt")
         props["whisker"].setdefault("solid_capstyle", "butt")
         props["flier"].setdefault("markersize", fliersize)
+
+        return props, linewidth
+
+    def _get_box_style_props(self, props, maincolor, linecolor, fill, linewidth):
+        """Get styled properties for box plot elements."""
+        if fill:
+            boxprops = {
+                "facecolor": maincolor, "edgecolor": linecolor, **props["box"]
+            }
+            medianprops = {"color": linecolor, **props["median"]}
+            whiskerprops = {"color": linecolor, **props["whisker"]}
+            flierprops = {"markeredgecolor": linecolor, **props["flier"]}
+            capprops = {"color": linecolor, **props["cap"]}
+        else:
+            boxprops = {"color": maincolor, **props["box"]}
+            medianprops = {"color": maincolor, **props["median"]}
+            whiskerprops = {"color": maincolor, **props["whisker"]}
+            flierprops = {"markeredgecolor": maincolor, **props["flier"]}
+            capprops = {"color": maincolor, **props["cap"]}
+
+        if linewidth is not None:
+            for prop_dict in [boxprops, medianprops, whiskerprops, capprops]:
+                prop_dict.setdefault("linewidth", linewidth)
+
+        return boxprops, medianprops, whiskerprops, flierprops, capprops
+
+    def plot_boxes(
+        self,
+        width,
+        dodge,
+        gap,
+        fill,
+        whis,
+        color,
+        linecolor,
+        linewidth,
+        fliersize,
+        plot_kws,
+    ):
+
+        iter_vars = ["hue"]
+        value_var = {"x": "y", "y": "x"}[self.orient]
+
+        props, linewidth = self._prepare_box_props(
+            fill, color, linecolor, linewidth, fliersize, plot_kws
+        )
+        bootstrap = plot_kws.pop("bootstrap", mpl.rcParams["boxplot.bootstrap"])
+        plot_kws.setdefault("shownotches", plot_kws.pop("notch", False))
 
         orientation = {"x": "vertical", "y": "horizontal"}[self.orient]
 
@@ -658,25 +722,11 @@ class _CategoricalPlotter(VectorPlotter):
 
             linear_orient_scale = getattr(ax, f"get_{self.orient}scale")() == "linear"
 
-            maincolor = self._hue_map(sub_vars["hue"]) if "hue" in sub_vars else color
-            if fill:
-                boxprops = {
-                    "facecolor": maincolor, "edgecolor": linecolor, **props["box"]
-                }
-                medianprops = {"color": linecolor, **props["median"]}
-                whiskerprops = {"color": linecolor, **props["whisker"]}
-                flierprops = {"markeredgecolor": linecolor, **props["flier"]}
-                capprops = {"color": linecolor, **props["cap"]}
-            else:
-                boxprops = {"color": maincolor, **props["box"]}
-                medianprops = {"color": maincolor, **props["median"]}
-                whiskerprops = {"color": maincolor, **props["whisker"]}
-                flierprops = {"markeredgecolor": maincolor, **props["flier"]}
-                capprops = {"color": maincolor, **props["cap"]}
-
-            if linewidth is not None:
-                for prop_dict in [boxprops, medianprops, whiskerprops, capprops]:
-                    prop_dict.setdefault("linewidth", linewidth)
+            maincolor = self._get_main_color(sub_vars, color)
+            (boxprops, medianprops, whiskerprops,
+             flierprops, capprops) = self._get_box_style_props(
+                props, maincolor, linecolor, fill, linewidth
+            )
 
             default_kws = dict(
                 bxpstats=stats.to_dict("records"),
@@ -893,6 +943,57 @@ class _CategoricalPlotter(VectorPlotter):
         common_kws = {**box_kws, "linewidth": linewidth, "edgecolor": linecolor}
         self._configure_legend(ax, legend_artist, common_kws)
 
+    def _compute_violin_normalization(self, violin_data, common_norm):
+        """Compute normalization statistics for violin plots."""
+        def vars_to_key(sub_vars):
+            return tuple((k, v) for k, v in sub_vars.items() if k != self.orient)
+
+        norm_keys = [vars_to_key(violin["sub_vars"]) for violin in violin_data]
+        if common_norm:
+            common_max_density = np.nanmax([v["density"].max() for v in violin_data])
+            common_max_count = np.nanmax([len(v["observations"]) for v in violin_data])
+            max_density = {key: common_max_density for key in norm_keys}
+            max_count = {key: common_max_count for key in norm_keys}
+        else:
+            with warnings.catch_warnings():
+                warnings.filterwarnings('ignore', "All-NaN (slice|axis) encountered")
+                max_density = {
+                    key: np.nanmax([
+                        v["density"].max() for v in violin_data
+                        if vars_to_key(v["sub_vars"]) == key
+                    ]) for key in norm_keys
+                }
+            max_count = {
+                key: np.nanmax([
+                    len(v["observations"]) for v in violin_data
+                    if vars_to_key(v["sub_vars"]) == key
+                ]) for key in norm_keys
+            }
+        return max_density, max_count, vars_to_key
+
+    def _compute_violin_span(self, violin, data, density_norm, max_density, max_count, 
+                             norm_key, hw, split):
+        """Compute the span for a violin plot.
+        
+        Returns
+        -------
+        span : array-like
+            The computed span values
+        peak_density : float
+            The peak density value (used for handling singular datasets)
+        """
+        peak_density = violin["density"].max()
+        if np.isnan(peak_density):
+            span = 1
+        elif density_norm == "area":
+            span = data["density"] / max_density[norm_key]
+        elif density_norm == "count":
+            count = len(violin["observations"])
+            span = data["density"] / peak_density * (count / max_count[norm_key])
+        elif density_norm == "width":
+            span = data["density"] / peak_density
+        return span * hw * (2 if split else 1), peak_density
+
     def plot_violins(
         self,
         width,
@@ -961,36 +1062,12 @@ class _CategoricalPlotter(VectorPlotter):
                 "ax": self._get_axes(sub_vars),
             })
 
-        # Once we've computed all the KDEs, get statistics for normalization
-        def vars_to_key(sub_vars):
-            return tuple((k, v) for k, v in sub_vars.items() if k != self.orient)
-
-        norm_keys = [vars_to_key(violin["sub_vars"]) for violin in violin_data]
-        if common_norm:
-            common_max_density = np.nanmax([v["density"].max() for v in violin_data])
-            common_max_count = np.nanmax([len(v["observations"]) for v in violin_data])
-            max_density = {key: common_max_density for key in norm_keys}
-            max_count = {key: common_max_count for key in norm_keys}
-        else:
-            with warnings.catch_warnings():
-                # Ignore warning when all violins are singular; it's not important
-                warnings.filterwarnings('ignore', "All-NaN (slice|axis) encountered")
-                max_density = {
-                    key: np.nanmax([
-                        v["density"].max() for v in violin_data
-                        if vars_to_key(v["sub_vars"]) == key
-                    ]) for key in norm_keys
-                }
-            max_count = {
-                key: np.nanmax([
-                    len(v["observations"]) for v in violin_data
-                    if vars_to_key(v["sub_vars"]) == key
-                ]) for key in norm_keys
-            }
+        max_density, max_count, vars_to_key = self._compute_violin_normalization(
+            violin_data, common_norm
+        )
 
         real_width = width * self._native_width
 
-        # Now iterate through the violins again to apply the normalization and plot
         for violin in violin_data:
 
             index = pd.RangeIndex(0, max(len(violin["support"]), 1))
@@ -1006,20 +1083,11 @@ class _CategoricalPlotter(VectorPlotter):
             if gap:
                 data["width"] *= 1 - gap
 
-            # Normalize the density across the distribution(s) and relative to the width
             norm_key = vars_to_key(violin["sub_vars"])
             hw = data["width"] / 2
-            peak_density = violin["density"].max()
-            if np.isnan(peak_density):
-                span = 1
-            elif density_norm == "area":
-                span = data["density"] / max_density[norm_key]
-            elif density_norm == "count":
-                count = len(violin["observations"])
-                span = data["density"] / peak_density * (count / max_count[norm_key])
-            elif density_norm == "width":
-                span = data["density"] / peak_density
-            span = span * hw * (2 if split else 1)
+            span, peak_density = self._compute_violin_span(
+                violin, data, density_norm, max_density, max_count, norm_key, hw, split
+            )
 
             # Handle split violins (i.e. asymmetric spans)
             right_side = (
@@ -1169,6 +1237,39 @@ class _CategoricalPlotter(VectorPlotter):
         common_kws = {**plot_kws, "linewidth": linewidth, "edgecolor": linecolor}
         self._configure_legend(ax, legend_artist, common_kws)
 
+    def _compute_base_positions(self):
+        """Compute base positions for point plots."""
+        base_positions = self.var_levels[self.orient]
+        if self.var_types[self.orient] == "categorical":
+            min_cat_val = int(self.comp_data[self.orient].min())
+            max_cat_val = int(self.comp_data[self.orient].max())
+            base_positions = [i for i in range(min_cat_val, max_cat_val + 1)]
+        return base_positions
+
+    def _compute_dodge_offset(self, hue_idx, dodge, n_hue_levels):
+        """Compute dodge offset for point plots."""
+        if dodge is True:
+            dodge = .025 * n_hue_levels
+        if dodge:
+            step_size = dodge / (n_hue_levels - 1)
+            return -dodge / 2 + step_size * hue_idx
+        return 0
+
+    def _aggregate_data(self, sub_data, aggregator, agg_var, positions, ax):
+        """Aggregate data for bar and point plots."""
+        if sub_data.empty:
+            return sub_data
+        ori_axis = getattr(ax, f"{self.orient}axis")
+        transform, _ = _get_transform_functions(ax, self.orient)
+        transformed_positions = transform(ori_axis.convert_units(positions))
+        return (
+            sub_data
+            .groupby(self.orient)
+            .apply(aggregator, agg_var, **groupby_apply_include_groups(False))
+            .reindex(pd.Index(transformed_positions, name=self.orient))
+            .reset_index()
+        )
+
     def plot_points(
         self,
         aggregator,
@@ -1192,15 +1293,8 @@ class _CategoricalPlotter(VectorPlotter):
         markers = self._map_prop_with_hue("marker", markers, "o", plot_kws)
         linestyles = self._map_prop_with_hue("linestyle", linestyles, "-", plot_kws)
 
-        base_positions = self.var_levels[self.orient]
-        if self.var_types[self.orient] == "categorical":
-            min_cat_val = int(self.comp_data[self.orient].min())
-            max_cat_val = int(self.comp_data[self.orient].max())
-            base_positions = [i for i in range(min_cat_val, max_cat_val + 1)]
-
+        base_positions = self._compute_base_positions()
         n_hue_levels = 0 if self._hue_map.levels is None else len(self._hue_map.levels)
-        if dodge is True:
-            dodge = .025 * n_hue_levels
 
         ax = self.ax
 
@@ -1210,22 +1304,14 @@ class _CategoricalPlotter(VectorPlotter):
 
             ax = self._get_axes(sub_vars)
 
-            ori_axis = getattr(ax, f"{self.orient}axis")
-            transform, _ = _get_transform_functions(ax, self.orient)
-            positions = transform(ori_axis.convert_units(base_positions))
-            agg_data = sub_data if sub_data.empty else (
-                sub_data
-                .groupby(self.orient)
-                .apply(aggregator, agg_var, **groupby_apply_include_groups(False))
-                .reindex(pd.Index(positions, name=self.orient))
-                .reset_index()
-            )
+            agg_data = self._aggregate_data(sub_data, aggregator, agg_var, 
+                                           base_positions, ax)
 
-            if dodge:
+            if dodge and "hue" in sub_vars:
                 hue_idx = self._hue_map.levels.index(sub_vars["hue"])
-                step_size = dodge / (n_hue_levels - 1)
-                offset = -dodge / 2 + step_size * hue_idx
-                agg_data[self.orient] += offset * self._native_width
+                offset = self._compute_dodge_offset(hue_idx, dodge, n_hue_levels)
+                if offset:
+                    agg_data[self.orient] += offset * self._native_width
 
             self._invert_scale(ax, agg_data)
 
@@ -1284,12 +1370,7 @@ class _CategoricalPlotter(VectorPlotter):
 
             ax = self._get_axes(sub_vars)
 
-            agg_data = sub_data if sub_data.empty else (
-                sub_data
-                .groupby(self.orient)
-                .apply(aggregator, agg_var, **groupby_apply_include_groups(False))
-                .reset_index()
-            )
+            agg_data = self._aggregate_bar_data(sub_data, aggregator, agg_var)
 
             agg_data["width"] = width * self._native_width
             if dodge:
@@ -1300,36 +1381,51 @@ class _CategoricalPlotter(VectorPlotter):
             agg_data["edge"] = agg_data[self.orient] - agg_data["width"] / 2
             self._invert_scale(ax, agg_data)
 
-            if self.orient == "x":
-                bar_func = ax.bar
-                kws = dict(
-                    x=agg_data["edge"], height=agg_data["y"], width=agg_data["width"]
-                )
-            else:
-                bar_func = ax.barh
-                kws = dict(
-                    y=agg_data["edge"], width=agg_data["x"], height=agg_data["width"]
-                )
-
-            main_color = self._hue_map(sub_vars["hue"]) if "hue" in sub_vars else color
-
-            # Set both color and facecolor for property cycle logic
-            kws["align"] = "edge"
-            if fill:
-                kws.update(color=main_color, facecolor=main_color)
-            else:
-                kws.update(color=main_color, edgecolor=main_color, facecolor="none")
+            bar_func, kws = self._prepare_bar_kwargs(ax, agg_data, fill, sub_vars, color)
 
             bar_func(**{**kws, **plot_kws})
 
             if aggregator.error_method is not None:
                 self.plot_errorbars(
                     ax, agg_data, capsize,
-                    {"color": ".26" if fill else main_color, **err_kws}
+                    {"color": ".26" if fill else kws.get("color", color), **err_kws}
                 )
 
         legend_artist = _get_patch_legend_artist(fill)
         self._configure_legend(ax, legend_artist, plot_kws)
+
+    def _aggregate_bar_data(self, sub_data, aggregator, agg_var):
+        """Aggregate data for bar plots."""
+        if sub_data.empty:
+            return sub_data
+        return (
+            sub_data
+            .groupby(self.orient)
+            .apply(aggregator, agg_var, **groupby_apply_include_groups(False))
+            .reset_index()
+        )
+
+    def _prepare_bar_kwargs(self, ax, agg_data, fill, sub_vars, color):
+        """Prepare keyword arguments for bar plotting."""
+        if self.orient == "x":
+            bar_func = ax.bar
+            kws = dict(
+                x=agg_data["edge"], height=agg_data["y"], width=agg_data["width"]
+            )
+        else:
+            bar_func = ax.barh
+            kws = dict(
+                y=agg_data["edge"], width=agg_data["x"], height=agg_data["width"]
+            )
+
+        main_color = self._get_main_color(sub_vars, color)
+        kws["align"] = "edge"
+        if fill:
+            kws.update(color=main_color, facecolor=main_color)
+        else:
+            kws.update(color=main_color, edgecolor=main_color, facecolor="none")
+
+        return bar_func, kws
 
     def plot_errorbars(self, ax, data, capsize, err_kws):
 
