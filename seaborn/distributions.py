@@ -132,6 +132,99 @@ class _DistributionPlotter(VectorPlotter):
         # TODO see above points about where this should go
         return bool({"x", "y"} & set(self.variables))
 
+    # ---------------------------------------------------------------------------
+    # Data preparation and preprocessing helpers
+    # ---------------------------------------------------------------------------
+
+    def _get_scale_transforms(self, variable):
+        """Get forward and inverse transform functions for a given variable.
+
+        Handles axis scale transformations consistently across plot types.
+
+        Parameters
+        ----------
+        variable : str
+            The axis variable ("x" or "y") to get transforms for.
+
+        Returns
+        -------
+        fwd, inv : callable
+            Forward and inverse transform functions.
+
+        """
+        ax = self.ax if self.ax is not None else plt.gca()
+        return _get_transform_functions(ax, variable)
+
+    def _prepare_subset_data(self, sub_data, data_variable, for_computation=True):
+        """Prepare data for a single subset (hue/col/row combination).
+
+        Extracts and cleans subset-specific data, handling weights and
+        optionally computing summary statistics for normalization.
+
+        Parameters
+        ----------
+        sub_data : pd.DataFrame
+            DataFrame containing the subset of data to prepare.
+        data_variable : str
+            The primary data variable ("x" or "y").
+        for_computation : bool
+            If True, compute and return normalization weights.
+
+        Returns
+        -------
+        observations : pd.Series
+            The primary variable values for this subset.
+        weights : pd.Series or None
+            Weight values if weight variable is defined.
+        part_weight : float
+            Sum of weights or count of observations for normalization.
+
+        """
+        # Create a subset with only the needed columns and drop NaNs
+        # This ensures observations and weights are aligned and have no missing values
+        subset_cols = [data_variable]
+        if "weights" in sub_data:
+            subset_cols.append("weights")
+        subset = sub_data[subset_cols].dropna()
+        
+        observations = subset[data_variable]
+        weights = subset.get("weights", None)
+
+        if not for_computation:
+            return observations, weights, None
+
+        if weights is not None:
+            part_weight = weights.sum()
+        else:
+            part_weight = len(subset)
+
+        return observations, weights, part_weight
+
+    def _compute_normalization_weights(self, data_variable=None):
+        """Compute the total weight for cross-subset normalization.
+
+        Parameters
+        ----------
+        data_variable : str, optional
+            Variable to use for checking data presence (univariate only).
+
+        Returns
+        -------
+        whole_weight : float
+            Total weight across all data for normalization.
+
+        """
+        all_data = self.comp_data.dropna()
+        if "weights" in all_data:
+            whole_weight = all_data["weights"].sum()
+        else:
+            whole_weight = len(all_data)
+        return whole_weight
+
+    # ---------------------------------------------------------------------------
+    # Legend and annotation helpers
+    # ---------------------------------------------------------------------------
+
     def _add_legend(
         self,
         ax_obj, artist, fill, element, multiple, alpha, artist_kws, legend_kws,
@@ -214,6 +307,464 @@ class _DistributionPlotter(VectorPlotter):
         colors = np.clip([husl.husl_to_rgb(*hsl) for hsl in ramp], 0, 1)
         return mpl.colors.ListedColormap(colors[::-1])
 
+    # ---------------------------------------------------------------------------
+    # Plotting helpers (drawing elements)
+    # ---------------------------------------------------------------------------
+
+    def _get_subset_color(self, sub_vars, base_color):
+        """Get the appropriate color for a given subset (handles hue mapping).
+
+        Parameters
+        ----------
+        sub_vars : dict
+            Dictionary of subset variables (hue, col, row).
+        base_color : color specification
+            Default color to use when there's no hue mapping.
+
+        Returns
+        -------
+        color
+            Matplotlib color specification for this subset.
+
+        """
+        if "hue" in self.variables:
+            return self._hue_map(sub_vars["hue"])
+        return base_color
+
+    def _draw_histogram_bars(
+        self, ax, hist_data, bottom, data_variable, artist_kws, sticky_data, sticky_stat
+    ):
+        """Draw histogram using bar plot elements.
+
+        Parameters
+        ----------
+        ax : matplotlib.axes.Axes
+            Axes to draw on.
+        hist_data : pd.DataFrame
+            Histogram data with edges, widths, heights columns.
+        bottom : array-like
+            Baseline for each bar.
+        data_variable : str
+            The primary data variable ("x" or "y").
+        artist_kws : dict
+            Keyword arguments for the bar artist.
+        sticky_data : tuple
+            Sticky edges for data axis.
+        sticky_stat : tuple
+            Sticky edges for statistic axis.
+
+        Returns
+        -------
+        artists : list of matplotlib.patches.Rectangle
+            The bar artists that were drawn.
+
+        """
+        plot_func = ax.bar if data_variable == "x" else ax.barh
+        artists = plot_func(
+            hist_data["edges"],
+            hist_data["heights"] - bottom,
+            hist_data["widths"],
+            bottom,
+            align="edge",
+            **artist_kws,
+        )
+
+        for bar in artists:
+            if data_variable == "x":
+                bar.sticky_edges.x[:] = sticky_data
+                bar.sticky_edges.y[:] = sticky_stat
+            else:
+                bar.sticky_edges.x[:] = sticky_stat
+                bar.sticky_edges.y[:] = sticky_data
+
+        return artists
+
+    def _draw_histogram_step(
+        self, ax, hist_data, bottom, data_variable, artist_kws, fill, sticky_data, sticky_stat
+    ):
+        """Draw histogram using step plot elements.
+
+        Parameters
+        ----------
+        ax : matplotlib.axes.Axes
+            Axes to draw on.
+        hist_data : pd.DataFrame
+            Histogram data with edges, widths, heights columns.
+        bottom : array-like
+            Baseline for each step segment.
+        data_variable : str
+            The primary data variable ("x" or "y").
+        artist_kws : dict
+            Keyword arguments for the step artist.
+        fill : bool
+            If True, fill under the step.
+        sticky_data : tuple
+            Sticky edges for data axis.
+        sticky_stat : tuple
+            Sticky edges for statistic axis.
+
+        Returns
+        -------
+        artist : matplotlib Artist
+            The step or fill_between artist that was drawn.
+
+        """
+        final = hist_data.iloc[-1]
+        x = np.append(hist_data["edges"], final["edges"] + final["widths"])
+        y = np.append(hist_data["heights"], final["heights"])
+        b = np.append(bottom, bottom[-1])
+
+        if data_variable == "x":
+            step = "post"
+            drawstyle = "steps-post"
+        else:
+            step = "post"
+            drawstyle = "steps-pre"
+
+        if data_variable == "x":
+            if fill:
+                artist = ax.fill_between(x, b, y, step=step, **artist_kws)
+            else:
+                artist, = ax.plot(x, y, drawstyle=drawstyle, **artist_kws)
+            artist.sticky_edges.x[:] = sticky_data
+            artist.sticky_edges.y[:] = sticky_stat
+        else:
+            if fill:
+                artist = ax.fill_betweenx(x, b, y, step=step, **artist_kws)
+            else:
+                artist, = ax.plot(y, x, drawstyle=drawstyle, **artist_kws)
+            artist.sticky_edges.x[:] = sticky_stat
+            artist.sticky_edges.y[:] = sticky_data
+
+        return [artist]
+
+    def _draw_histogram_poly(
+        self, ax, hist_data, bottom, data_variable, artist_kws, fill, sticky_data, sticky_stat
+    ):
+        """Draw histogram using polygon/line elements.
+
+        Parameters
+        ----------
+        ax : matplotlib.axes.Axes
+            Axes to draw on.
+        hist_data : pd.DataFrame
+            Histogram data with edges, widths, heights columns.
+        bottom : array-like
+            Baseline for each polygon segment.
+        data_variable : str
+            The primary data variable ("x" or "y").
+        artist_kws : dict
+            Keyword arguments for the polygon/line artist.
+        fill : bool
+            If True, fill the polygon area.
+        sticky_data : tuple
+            Sticky edges for data axis.
+        sticky_stat : tuple
+            Sticky edges for statistic axis.
+
+        Returns
+        -------
+        artist : matplotlib Artist
+            The line or fill_between artist that was drawn.
+
+        """
+        x = hist_data["edges"] + hist_data["widths"] / 2
+        y = hist_data["heights"]
+        b = bottom
+
+        if data_variable == "x":
+            if fill:
+                artist = ax.fill_between(x, b, y, **artist_kws)
+            else:
+                artist, = ax.plot(x, y, **artist_kws)
+            artist.sticky_edges.x[:] = sticky_data
+            artist.sticky_edges.y[:] = sticky_stat
+        else:
+            if fill:
+                artist = ax.fill_betweenx(x, b, y, **artist_kws)
+            else:
+                artist, = ax.plot(y, x, **artist_kws)
+            artist.sticky_edges.x[:] = sticky_stat
+            artist.sticky_edges.y[:] = sticky_data
+
+        return [artist]
+
+    def _draw_histogram_element(
+        self,
+        element,
+        ax,
+        hist_data,
+        bottom,
+        data_variable,
+        artist_kws,
+        fill,
+        sticky_data,
+        sticky_stat,
+    ):
+        """Dispatch to appropriate histogram element drawing method.
+
+        Parameters
+        ----------
+        element : str
+            Type of histogram element ("bars", "step", "poly").
+        ax : matplotlib.axes.Axes
+            Axes to draw on.
+        hist_data : pd.DataFrame
+            Histogram data with edges, widths, heights columns.
+        bottom : array-like
+            Baseline for each element.
+        data_variable : str
+            The primary data variable ("x" or "y").
+        artist_kws : dict
+            Keyword arguments for the artist.
+        fill : bool
+            If True, fill the element area.
+        sticky_data : tuple
+            Sticky edges for data axis.
+        sticky_stat : tuple
+            Sticky edges for statistic axis.
+
+        Returns
+        -------
+        artists : list of matplotlib Artist
+            The artists that were drawn.
+
+        """
+        if element == "bars":
+            return self._draw_histogram_bars(
+                ax, hist_data, bottom, data_variable, artist_kws, sticky_data, sticky_stat
+            )
+        elif element == "step":
+            return self._draw_histogram_step(
+                ax, hist_data, bottom, data_variable, artist_kws, fill, sticky_data, sticky_stat
+            )
+        elif element == "poly":
+            return self._draw_histogram_poly(
+                ax, hist_data, bottom, data_variable, artist_kws, fill, sticky_data, sticky_stat
+            )
+        return []
+
+    def _draw_kde_curve(self, ax, density, data_variable, color, line_kws):
+        """Draw KDE curve over histogram.
+
+        Parameters
+        ----------
+        ax : matplotlib.axes.Axes
+            Axes to draw on.
+        density : pd.Series
+            Density values with support as index.
+        data_variable : str
+            The primary data variable ("x" or "y").
+        color
+            Color for the line.
+        line_kws : dict
+            Keyword arguments for the line artist.
+
+        Returns
+        -------
+        line : matplotlib.lines.Line2D
+            The KDE curve artist.
+
+        """
+        support = density.index
+        if data_variable == "x":
+            line_args = support, density
+            sticky_x, sticky_y = None, (0, np.inf)
+        else:
+            line_args = density, support
+            sticky_x, sticky_y = (0, np.inf), None
+
+        line_kws = line_kws.copy()
+        line_kws["color"] = to_rgba(color, 1)
+        line, = ax.plot(*line_args, **line_kws)
+
+        if sticky_x is not None:
+            line.sticky_edges.x[:] = sticky_x
+        if sticky_y is not None:
+            line.sticky_edges.y[:] = sticky_y
+
+        return line
+
+    # ---------------------------------------------------------------------------
+    # Visual adjustment helpers
+    # ---------------------------------------------------------------------------
+
+    def _get_histogram_alpha(self, fill, element, multiple, has_kde):
+        """Determine appropriate alpha transparency for histogram.
+
+        Parameters
+        ----------
+        fill : bool
+            Whether the histogram is filled.
+        element : str
+            Type of histogram element.
+        multiple : str
+            Multiple handling method ("layer", "stack", etc.).
+        has_kde : bool
+            Whether KDE curve is being drawn.
+
+        Returns
+        -------
+        alpha : float
+            Appropriate alpha value for visualization.
+
+        """
+        if fill:
+            if "hue" in self.variables and multiple == "layer":
+                return .5 if element == "bars" else .25
+            elif has_kde:
+                return .5
+            else:
+                return .75
+        else:
+            return 1
+
+    def _get_histogram_sticky_edges(self, histograms, multiple):
+        """Compute sticky edges for autoscaling behavior.
+
+        Parameters
+        ----------
+        histograms : dict or pd.DataFrame
+            Computed histogram data.
+        multiple : str
+            Multiple handling method.
+
+        Returns
+        -------
+        sticky_stat : tuple
+            Sticky edges for statistic axis.
+        sticky_data : tuple or list
+            Sticky edges for data axis.
+
+        """
+        sticky_stat = (0, 1) if multiple == "fill" else (0, np.inf)
+        if multiple == "fill":
+            bin_vals = histograms.index.to_frame()
+            edges = bin_vals["edges"]
+            widths = bin_vals["widths"]
+            sticky_data = (
+                edges.min(),
+                edges.max() + widths.loc[edges.idxmax()]
+            )
+        else:
+            sticky_data = []
+        return sticky_data, sticky_stat
+
+    def _compute_default_bar_width(self, histograms, data_variable):
+        """Compute default bar linewidth based on data scaling.
+
+        Parameters
+        ----------
+        histograms : dict or pd.DataFrame
+            Computed histogram data.
+        data_variable : str
+            The primary data variable ("x" or "y").
+
+        Returns
+        -------
+        default_linewidth : float
+            Computed default linewidth in points.
+
+        """
+        hist_metadata = pd.concat([
+            h.index.to_frame() for _, h in histograms.items()
+        ]).reset_index(drop=True)
+        thin_bar_idx = hist_metadata["widths"].idxmin()
+        binwidth = hist_metadata.loc[thin_bar_idx, "widths"]
+        left_edge = hist_metadata.loc[thin_bar_idx, "edges"]
+
+        default_linewidth = math.inf
+        for sub_vars, _ in self.iter_data():
+            ax = self._get_axes(sub_vars)
+            ax.autoscale_view()
+
+            pts_x, pts_y = 72 / ax.figure.dpi * abs(
+                ax.transData.transform([left_edge + binwidth] * 2)
+                - ax.transData.transform([left_edge] * 2)
+            )
+            if data_variable == "x":
+                binwidth_points = pts_x
+            else:
+                binwidth_points = pts_y
+
+            default_linewidth = min(.1 * binwidth_points, default_linewidth)
+
+        return default_linewidth
+
+    def _adjust_histogram_bar_widths(self, hist_artists, default_linewidth, fill):
+        """Adjust bar linewidths to appropriate size based on plot scaling.
+
+        Parameters
+        ----------
+        hist_artists : list of matplotlib.patches.Rectangle
+            Bar artists to adjust.
+        default_linewidth : float
+            Computed default linewidth.
+        fill : bool
+            Whether bars are filled.
+
+        """
+        for bar in hist_artists:
+            max_linewidth = bar.get_linewidth()
+            if not fill:
+                max_linewidth *= 1.5
+
+            linewidth = min(default_linewidth, max_linewidth)
+            if not fill:
+                linewidth = max(linewidth, .5)
+
+            bar.set_linewidth(linewidth)
+
+    def _add_histogram_legend(
+        self, ax_obj, fill, element, multiple, alpha, plot_kws, legend=True
+    ):
+        """Add legend for histogram plot.
+
+        Parameters
+        ----------
+        ax_obj : Axes or FacetGrid
+            Axes or FacetGrid object to add legend to.
+        fill : bool
+            Whether histogram elements are filled.
+        element : str
+            Type of histogram element.
+        multiple : str
+            Multiple handling method.
+        alpha : float
+            Transparency value.
+        plot_kws : dict
+            Keyword arguments for legend artists.
+        legend : bool, default=True
+            Whether to add legend.
+
+        """
+        if "hue" not in self.variables or not legend:
+            return
+
+        if fill or element == "bars":
+            artist = partial(mpl.patches.Patch)
+        else:
+            artist = partial(mpl.lines.Line2D, [], [])
+
+        self._add_legend(
+            ax_obj, artist, fill, element, multiple, alpha, plot_kws, {},
+        )
+
+    def _finalize_distribution_plot(self, ax, x_label, y_label):
+        """Set axis labels and finalize distribution plot.
+
+        Parameters
+        ----------
+        ax : matplotlib.axes.Axes
+            Axes object to label.
+        x_label : str
+            Default x-axis label.
+        y_label : str
+            Default y-axis label.
+
+        """
+        self._add_axis_labels(ax, x_label, y_label)
+
     def _default_discrete(self):
         """Find default values for discrete hist estimation based on variable type."""
         if self.univariate:
@@ -223,6 +774,133 @@ class _DistributionPlotter(VectorPlotter):
             discrete_y = self.var_types["y"] == "categorical"
             discrete = discrete_x, discrete_y
         return discrete
+
+    # ---------------------------------------------------------------------------
+    # Univariate computation helpers
+    # ---------------------------------------------------------------------------
+
+    def _compute_univariate_histogram(
+        self,
+        estimator,
+        data_variable,
+        common_bins,
+        common_norm,
+        shrink=1,
+    ):
+        """Compute histogram data for all subsets.
+
+        Separates histogram computation from plotting. Computes bin edges, heights,
+        widths, and handles normalization for all subsets defined by semantic
+        mappings (hue/col/row).
+
+        Parameters
+        ----------
+        estimator : Hist
+            The histogram estimator object with binning parameters configured.
+        data_variable : str
+            The primary data variable ("x" or "y").
+        common_bins : bool
+            If True, use same bins across all subsets.
+        common_norm : bool
+            If True, normalize across all subsets.
+        shrink : float, default=1
+            Scale factor for bin widths.
+
+        Returns
+        -------
+        histograms : dict of pd.Series
+            Dictionary mapping subset keys to histogram data. Each series has a
+            MultiIndex of (edges, widths) and values are histogram heights.
+        whole_weight : float
+            Total weight across all subsets for normalization.
+
+        """
+        histograms = {}
+        all_data = self.comp_data.dropna()
+        multiple_histograms = set(self.variables) - {"x", "y"}
+
+        if common_norm:
+            whole_weight = self._compute_normalization_weights()
+        else:
+            whole_weight = len(all_data)
+
+        if multiple_histograms and common_bins:
+            # Ensure all_data has 'weight' column (singular) for Hist estimator
+            all_data_eval = all_data.copy()
+            if "weights" in all_data_eval:
+                all_data_eval["weight"] = all_data_eval["weights"]
+            bin_kws = estimator._define_bin_params(all_data_eval, data_variable, None)
+        else:
+            bin_kws = None
+
+        for sub_vars, sub_data in self.iter_data("hue", from_comp_data=True):
+            key = tuple(sub_vars.items())
+            observations, weights, part_weight = self._prepare_subset_data(
+                sub_data, data_variable
+            )
+
+            # Ensure sub_data has 'weight' column (singular) for Hist estimator
+            # which expects 'weight' not 'weights' (plural)
+            sub_data_eval = sub_data.copy()
+            if weights is not None:
+                sub_data_eval["weight"] = weights
+
+            if not (multiple_histograms and common_bins):
+                bin_kws = estimator._define_bin_params(sub_data_eval, data_variable, None)
+
+            res = estimator._normalize(estimator._eval(sub_data_eval, data_variable, bin_kws))
+            heights = res[estimator.stat].to_numpy()
+            widths = res["space"].to_numpy()
+            edges = res[data_variable].to_numpy() - widths / 2
+
+            _, inv = self._get_scale_transforms(data_variable)
+            widths = inv(edges + widths) - inv(edges)
+            edges = inv(edges)
+
+            edges = edges + (1 - shrink) / 2 * widths
+            widths *= shrink
+            index = pd.MultiIndex.from_arrays([
+                pd.Index(edges, name="edges"),
+                pd.Index(widths, name="widths"),
+            ])
+            hist = pd.Series(heights, index=index, name="heights")
+
+            if common_norm:
+                hist *= part_weight / whole_weight
+
+            histograms[key] = hist
+
+        return histograms, whole_weight
+
+    def _scale_density_to_histogram(self, density, histogram, estimator, support):
+        """Scale KDE density values to match histogram scale.
+
+        Parameters
+        ----------
+        density : pd.Series
+            KDE density values with support as index.
+        histogram : pd.Series
+            Histogram heights.
+        estimator : Hist
+            Histogram estimator object.
+        support : np.ndarray
+            The support grid for the density.
+
+        Returns
+        -------
+        density : pd.Series
+            Scaled density values matching histogram scale.
+
+        """
+        heights = histogram.to_numpy()
+        widths = histogram.index.get_level_values("widths").to_numpy()
+
+        if estimator.cumulative:
+            hist_norm = heights.max()
+        else:
+            hist_norm = (heights * widths).sum()
+
+        return density * hist_norm
 
     def _resolve_multiple(self, curves, multiple):
         """Modify the density data structure to handle multiple densities."""
@@ -303,8 +981,28 @@ class _DistributionPlotter(VectorPlotter):
         estimate_kws,
         warn_singular=True,
     ):
+        """Compute kernel density estimate for all subsets.
 
-        # Initialize the estimator object
+        Parameters
+        ----------
+        data_variable : str
+            The primary data variable ("x" or "y").
+        common_norm : bool
+            If True, normalize across all subsets.
+        common_grid : bool
+            If True, use the same evaluation grid for all subsets.
+        estimate_kws : dict
+            Keyword arguments for KDE estimator.
+        warn_singular : bool, default=True
+            If True, warn when data has zero variance.
+
+        Returns
+        -------
+        densities : dict of pd.Series
+            Dictionary mapping subset keys to KDE density estimates.
+            Each series has support values as index and density as values.
+
+        """
         estimator = KDE(**estimate_kws)
 
         if set(self.variables) - {"x", "y"}:
@@ -314,34 +1012,23 @@ class _DistributionPlotter(VectorPlotter):
         else:
             common_norm = False
 
-        all_data = self.plot_data.dropna()
-        if common_norm and "weights" in all_data:
-            whole_weight = all_data["weights"].sum()
+        if common_norm:
+            whole_weight = self._compute_normalization_weights()
         else:
+            all_data = self.plot_data.dropna()
             whole_weight = len(all_data)
 
         densities = {}
 
         for sub_vars, sub_data in self.iter_data("hue", from_comp_data=True):
+            observations, weights, part_weight = self._prepare_subset_data(
+                sub_data, data_variable
+            )
 
-            # Extract the data points from this sub set and remove nulls
-            observations = sub_data[data_variable]
-
-            # Extract the weights for this subset of observations
-            if "weights" in self.variables:
-                weights = sub_data["weights"]
-                part_weight = weights.sum()
-            else:
-                weights = None
-                part_weight = len(sub_data)
-
-            # Estimate the density of observations at this level
             variance = np.nan_to_num(observations.var())
             singular = len(observations) < 2 or math.isclose(variance, 0)
             try:
                 if not singular:
-                    # Convoluted approach needed because numerical failures
-                    # can manifest in a few different ways.
                     density, support = estimator(observations, weights=weights)
             except np.linalg.LinAlgError:
                 singular = True
@@ -355,15 +1042,12 @@ class _DistributionPlotter(VectorPlotter):
                     warnings.warn(msg, UserWarning, stacklevel=4)
                 continue
 
-            # Invert the scaling of the support points
-            _, f_inv = self._get_scale_transforms(self.data_variable)
+            _, f_inv = self._get_scale_transforms(data_variable)
             support = f_inv(support)
 
-            # Apply a scaling factor so that the integral over all subsets is 1
             if common_norm:
                 density *= part_weight / whole_weight
 
-            # Store the density for this level
             key = tuple(sub_vars.items())
             densities[key] = pd.Series(density, index=support)
 
@@ -389,16 +1073,82 @@ class _DistributionPlotter(VectorPlotter):
         estimate_kws,
         **plot_kws,
     ):
+        """Plot univariate histogram using separated computation and plotting helpers.
 
-        # -- Default keyword dicts
+        Parameters
+        ----------
+        See histplot documentation for parameter descriptions.
+
+        Notes
+        -----
+        This method now delegates to extracted helper methods for:
+        1. Input validation and parameter preparation
+        2. Histogram computation (_compute_univariate_histogram)
+        3. KDE computation and scaling (_compute_univariate_density, _scale_density_to_histogram)
+        4. Histogram element drawing (_draw_histogram_element)
+        5. Visual adjustments and finalization
+
+        """
         kde_kws = {} if kde_kws is None else kde_kws.copy()
         line_kws = {} if line_kws is None else line_kws.copy()
         estimate_kws = {} if estimate_kws is None else estimate_kws.copy()
 
-        # --  Input checking
         _check_argument("multiple", ["layer", "stack", "fill", "dodge"], multiple)
         _check_argument("element", ["bars", "step", "poly"], element)
 
+        self._validate_weights_bin_settings(estimate_kws)
+
+        if estimate_kws["stat"] == "count":
+            common_norm = False
+
+        data_variable = self.data_variable
+        estimator = Hist(**estimate_kws)
+
+        histograms, _ = self._compute_univariate_histogram(
+            estimator, data_variable, common_bins, common_norm, shrink
+        )
+
+        densities = self._compute_scaled_kde(
+            kde, kde_kws, histograms, estimator, common_norm, common_bins
+        )
+
+        histograms, baselines = self._resolve_multiple(histograms, multiple)
+        if kde and densities:
+            densities, _ = self._resolve_multiple(
+                densities, None if multiple == "dodge" else multiple
+            )
+
+        sticky_data, sticky_stat = self._get_histogram_sticky_edges(histograms, multiple)
+        alpha = plot_kws.pop("alpha", self._get_histogram_alpha(fill, element, multiple, kde))
+
+        hist_artists = self._draw_histogram_subsets(
+            histograms, baselines, data_variable, element, fill,
+            color, plot_kws, alpha, sticky_data, sticky_stat,
+            kde, densities, line_kws
+        )
+
+        if element == "bars" and "linewidth" not in plot_kws:
+            default_linewidth = self._compute_default_bar_width(histograms, data_variable)
+            self._adjust_histogram_bar_widths(hist_artists, default_linewidth, fill)
+
+        ax = self.ax if self.ax is not None else self.facets.axes.flat[0]
+        x_label, y_label = self._get_stat_axis_labels(estimator.stat)
+        self._finalize_distribution_plot(ax, x_label, y_label)
+
+        ax_obj = self.ax if self.ax is not None else self.facets
+        self._add_histogram_legend(ax_obj, fill, element, multiple, alpha, plot_kws, legend)
+
+    def _validate_weights_bin_settings(self, estimate_kws):
+        """Validate bin settings when weights are provided.
+
+        Auto bins are not supported with weights; fall back to bins=10.
+
+        Parameters
+        ----------
+        estimate_kws : dict
+            Estimator keyword arguments containing bin settings.
+
+        """
         auto_bins_with_weights = (
             "weights" in self.variables
             and estimate_kws["bins"] == "auto"
@@ -413,349 +1163,162 @@ class _DistributionPlotter(VectorPlotter):
             warnings.warn(msg, UserWarning)
             estimate_kws["bins"] = 10
 
-        # Simplify downstream code if we are not normalizing
-        if estimate_kws["stat"] == "count":
-            common_norm = False
+    def _compute_scaled_kde(
+        self, kde, kde_kws, histograms, estimator, common_norm, common_bins
+    ):
+        """Compute KDE and scale it to match histogram scale.
 
-        orient = self.data_variable
+        Parameters
+        ----------
+        kde : bool
+            Whether to compute KDE.
+        kde_kws : dict
+            Keyword arguments for KDE computation.
+        histograms : dict
+            Precomputed histogram data for scaling reference.
+        estimator : Hist
+            Histogram estimator object.
+        common_norm : bool
+            Whether KDE should be normalized across all subsets.
+        common_bins : bool
+            Whether same evaluation grid should be used across subsets.
 
-        # Now initialize the Histogram estimator
-        estimator = Hist(**estimate_kws)
-        histograms = {}
+        Returns
+        -------
+        densities : dict or None
+            Scaled KDE densities if kde=True, else None.
 
-        # Do pre-compute housekeeping related to multiple groups
-        all_data = self.comp_data.dropna()
-        all_weights = all_data.get("weights", None)
+        """
+        if not kde:
+            return {}
 
-        multiple_histograms = set(self.variables) - {"x", "y"}
-        if multiple_histograms:
-            if common_bins:
-                bin_kws = estimator._define_bin_params(all_data, orient, None)
-        else:
-            common_norm = False
+        kde_kws.setdefault("cut", 0)
+        kde_kws["cumulative"] = estimator.cumulative
 
-        if common_norm and all_weights is not None:
-            whole_weight = all_weights.sum()
-        else:
-            whole_weight = len(all_data)
+        densities = self._compute_univariate_density(
+            self.data_variable, False, common_bins, kde_kws, warn_singular=False,
+        )
 
-        # Estimate the smoothed kernel densities, for use later
-        if kde:
-            # TODO alternatively, clip at min/max bins?
-            kde_kws.setdefault("cut", 0)
-            kde_kws["cumulative"] = estimate_kws["cumulative"]
-            densities = self._compute_univariate_density(
-                self.data_variable,
-                common_norm,
-                common_bins,
-                kde_kws,
-                warn_singular=False,
-            )
+        for key, hist in histograms.items():
+            if key in densities:
+                densities[key] = self._scale_density_to_histogram(
+                    densities[key], hist, estimator, densities[key].index
+                )
 
-        # First pass through the data to compute the histograms
-        for sub_vars, sub_data in self.iter_data("hue", from_comp_data=True):
+        return densities
 
-            # Prepare the relevant data
-            key = tuple(sub_vars.items())
-            orient = self.data_variable
+    def _draw_histogram_subsets(
+        self, histograms, baselines, data_variable, element, fill,
+        base_color, plot_kws, alpha, sticky_data, sticky_stat,
+        kde, densities, line_kws
+    ):
+        """Draw histogram for all subsets.
 
-            if "weights" in self.variables:
-                sub_data["weight"] = sub_data.pop("weights")
-                part_weight = sub_data["weight"].sum()
-            else:
-                part_weight = len(sub_data)
+        Parameters
+        ----------
+        histograms : dict
+            Computed histogram data.
+        baselines : dict
+            Baseline values for each subset.
+        data_variable : str
+            The primary data variable ("x" or "y").
+        element : str
+            Type of histogram element ("bars", "step", "poly").
+        fill : bool
+            Whether to fill the histogram elements.
+        base_color
+            Default color when no hue mapping.
+        plot_kws : dict
+            Keyword arguments for histogram elements.
+        alpha : float
+            Transparency value.
+        sticky_data : tuple
+            Sticky edges for data axis.
+        sticky_stat : tuple
+            Sticky edges for statistic axis.
+        kde : bool
+            Whether to draw KDE curves.
+        densities : dict
+            Computed KDE density data.
+        line_kws : dict
+            Keyword arguments for KDE lines.
 
-            # Do the histogram computation
-            if not (multiple_histograms and common_bins):
-                bin_kws = estimator._define_bin_params(sub_data, orient, None)
-            res = estimator._normalize(estimator._eval(sub_data, orient, bin_kws))
-            heights = res[estimator.stat].to_numpy()
-            widths = res["space"].to_numpy()
-            edges = res[orient].to_numpy() - widths / 2
+        Returns
+        -------
+        hist_artists : list
+            List of matplotlib artists for histogram elements.
 
-            # Rescale the smoothed curve to match the histogram
-            if kde and key in densities:
-                density = densities[key]
-                if estimator.cumulative:
-                    hist_norm = heights.max()
-                else:
-                    hist_norm = (heights * widths).sum()
-                densities[key] *= hist_norm
-
-            # Convert edges back to original units for plotting
-            ax = self._get_axes(sub_vars)
-            _, inv = _get_transform_functions(ax, self.data_variable)
-            widths = inv(edges + widths) - inv(edges)
-            edges = inv(edges)
-
-            # Pack the histogram data and metadata together
-            edges = edges + (1 - shrink) / 2 * widths
-            widths *= shrink
-            index = pd.MultiIndex.from_arrays([
-                pd.Index(edges, name="edges"),
-                pd.Index(widths, name="widths"),
-            ])
-            hist = pd.Series(heights, index=index, name="heights")
-
-            # Apply scaling to normalize across groups
-            if common_norm:
-                hist *= part_weight / whole_weight
-
-            # Store the finalized histogram data for future plotting
-            histograms[key] = hist
-
-        # Modify the histogram and density data to resolve multiple groups
-        histograms, baselines = self._resolve_multiple(histograms, multiple)
-        if kde:
-            densities, _ = self._resolve_multiple(
-                densities, None if multiple == "dodge" else multiple
-            )
-
-        # Set autoscaling-related meta
-        sticky_stat = (0, 1) if multiple == "fill" else (0, np.inf)
-        if multiple == "fill":
-            # Filled plots should not have any margins
-            bin_vals = histograms.index.to_frame()
-            edges = bin_vals["edges"]
-            widths = bin_vals["widths"]
-            sticky_data = (
-                edges.min(),
-                edges.max() + widths.loc[edges.idxmax()]
-            )
-        else:
-            sticky_data = []
-
-        # --- Handle default visual attributes
-
-        # Note: default linewidth is determined after plotting
-
-        # Default alpha should depend on other parameters
-        if fill:
-            # Note: will need to account for other grouping semantics if added
-            if "hue" in self.variables and multiple == "layer":
-                default_alpha = .5 if element == "bars" else .25
-            elif kde:
-                default_alpha = .5
-            else:
-                default_alpha = .75
-        else:
-            default_alpha = 1
-        alpha = plot_kws.pop("alpha", default_alpha)  # TODO make parameter?
-
+        """
         hist_artists = []
 
-        # Go back through the dataset and draw the plots
         for sub_vars, _ in self.iter_data("hue", reverse=True):
-
             key = tuple(sub_vars.items())
             hist = histograms[key].rename("heights").reset_index()
             bottom = np.asarray(baselines[key])
 
             ax = self._get_axes(sub_vars)
+            sub_color = self._get_subset_color(sub_vars, base_color)
+            artist_kws = self._artist_kws(plot_kws, fill, element, None, sub_color, alpha)
 
-            # Define the matplotlib attributes that depend on semantic mapping
-            if "hue" in self.variables:
-                sub_color = self._hue_map(sub_vars["hue"])
-            else:
-                sub_color = color
-
-            artist_kws = self._artist_kws(
-                plot_kws, fill, element, multiple, sub_color, alpha
+            artists = self._draw_histogram_element(
+                element, ax, hist, bottom, data_variable,
+                artist_kws, fill, sticky_data, sticky_stat
             )
+            hist_artists.extend(artists)
 
-            if element == "bars":
+            if kde and key in densities:
+                self._draw_kde_curve(ax, densities[key], data_variable, sub_color, line_kws)
 
-                # Use matplotlib bar plotting
+        return hist_artists
 
-                plot_func = ax.bar if self.data_variable == "x" else ax.barh
-                artists = plot_func(
-                    hist["edges"],
-                    hist["heights"] - bottom,
-                    hist["widths"],
-                    bottom,
-                    align="edge",
-                    **artist_kws,
-                )
+    def _get_stat_axis_labels(self, stat):
+        """Determine appropriate axis labels based on data orientation and statistic.
 
-                for bar in artists:
-                    if self.data_variable == "x":
-                        bar.sticky_edges.x[:] = sticky_data
-                        bar.sticky_edges.y[:] = sticky_stat
-                    else:
-                        bar.sticky_edges.x[:] = sticky_stat
-                        bar.sticky_edges.y[:] = sticky_data
+        Parameters
+        ----------
+        stat : str
+            The statistic being displayed (e.g., "count", "density").
 
-                hist_artists.extend(artists)
+        Returns
+        -------
+        x_label, y_label : str
+            Default labels for x and y axes.
 
-            else:
-
-                # Use either fill_between or plot to draw hull of histogram
-                if element == "step":
-
-                    final = hist.iloc[-1]
-                    x = np.append(hist["edges"], final["edges"] + final["widths"])
-                    y = np.append(hist["heights"], final["heights"])
-                    b = np.append(bottom, bottom[-1])
-
-                    if self.data_variable == "x":
-                        step = "post"
-                        drawstyle = "steps-post"
-                    else:
-                        step = "post"  # fillbetweenx handles mapping internally
-                        drawstyle = "steps-pre"
-
-                elif element == "poly":
-
-                    x = hist["edges"] + hist["widths"] / 2
-                    y = hist["heights"]
-                    b = bottom
-
-                    step = None
-                    drawstyle = None
-
-                if self.data_variable == "x":
-                    if fill:
-                        artist = ax.fill_between(x, b, y, step=step, **artist_kws)
-                    else:
-                        artist, = ax.plot(x, y, drawstyle=drawstyle, **artist_kws)
-                    artist.sticky_edges.x[:] = sticky_data
-                    artist.sticky_edges.y[:] = sticky_stat
-                else:
-                    if fill:
-                        artist = ax.fill_betweenx(x, b, y, step=step, **artist_kws)
-                    else:
-                        artist, = ax.plot(y, x, drawstyle=drawstyle, **artist_kws)
-                    artist.sticky_edges.x[:] = sticky_stat
-                    artist.sticky_edges.y[:] = sticky_data
-
-                hist_artists.append(artist)
-
-            if kde:
-
-                # Add in the density curves
-
-                try:
-                    density = densities[key]
-                except KeyError:
-                    continue
-                support = density.index
-
-                if "x" in self.variables:
-                    line_args = support, density
-                    sticky_x, sticky_y = None, (0, np.inf)
-                else:
-                    line_args = density, support
-                    sticky_x, sticky_y = (0, np.inf), None
-
-                line_kws["color"] = to_rgba(sub_color, 1)
-                line, = ax.plot(
-                    *line_args, **line_kws,
-                )
-
-                if sticky_x is not None:
-                    line.sticky_edges.x[:] = sticky_x
-                if sticky_y is not None:
-                    line.sticky_edges.y[:] = sticky_y
-
-        if element == "bars" and "linewidth" not in plot_kws:
-
-            # Now we handle linewidth, which depends on the scaling of the plot
-
-            # We will base everything on the minimum bin width
-            hist_metadata = pd.concat([
-                # Use .items for generality over dict or df
-                h.index.to_frame() for _, h in histograms.items()
-            ]).reset_index(drop=True)
-            thin_bar_idx = hist_metadata["widths"].idxmin()
-            binwidth = hist_metadata.loc[thin_bar_idx, "widths"]
-            left_edge = hist_metadata.loc[thin_bar_idx, "edges"]
-
-            # Set initial value
-            default_linewidth = math.inf
-
-            # Loop through subsets based only on facet variables
-            for sub_vars, _ in self.iter_data():
-
-                ax = self._get_axes(sub_vars)
-
-                # Needed in some cases to get valid transforms.
-                # Innocuous in other cases?
-                ax.autoscale_view()
-
-                # Convert binwidth from data coordinates to pixels
-                pts_x, pts_y = 72 / ax.figure.dpi * abs(
-                    ax.transData.transform([left_edge + binwidth] * 2)
-                    - ax.transData.transform([left_edge] * 2)
-                )
-                if self.data_variable == "x":
-                    binwidth_points = pts_x
-                else:
-                    binwidth_points = pts_y
-
-                # The relative size of the lines depends on the appearance
-                # This is a provisional value and may need more tweaking
-                default_linewidth = min(.1 * binwidth_points, default_linewidth)
-
-            # Set the attributes
-            for bar in hist_artists:
-
-                # Don't let the lines get too thick
-                max_linewidth = bar.get_linewidth()
-                if not fill:
-                    max_linewidth *= 1.5
-
-                linewidth = min(default_linewidth, max_linewidth)
-
-                # If not filling, don't let lines disappear
-                if not fill:
-                    min_linewidth = .5
-                    linewidth = max(linewidth, min_linewidth)
-
-                bar.set_linewidth(linewidth)
-
-        # --- Finalize the plot ----
-
-        # Axis labels
-        ax = self.ax if self.ax is not None else self.facets.axes.flat[0]
-        default_x = default_y = ""
+        """
         if self.data_variable == "x":
-            default_y = estimator.stat.capitalize()
-        if self.data_variable == "y":
-            default_x = estimator.stat.capitalize()
-        self._add_axis_labels(ax, default_x, default_y)
+            return "", stat.capitalize()
+        return stat.capitalize(), ""
 
-        # Legend for semantic variables
-        if "hue" in self.variables and legend:
+    # -------------------------------------------------------------------------------- #
+    # Bivariate histogram helpers
+    # -------------------------------------------------------------------------------- #
 
-            if fill or element == "bars":
-                artist = partial(mpl.patches.Patch)
-            else:
-                artist = partial(mpl.lines.Line2D, [], [])
-
-            ax_obj = self.ax if self.ax is not None else self.facets
-            self._add_legend(
-                ax_obj, artist, fill, element, multiple, alpha, plot_kws, {},
-            )
-
-    def plot_bivariate_histogram(
-        self,
-        common_bins, common_norm,
-        thresh, pthresh, pmax,
-        color, legend,
-        cbar, cbar_ax, cbar_kws,
-        estimate_kws,
-        **plot_kws,
+    def _compute_bivariate_histogram(
+        self, estimator, common_bins, common_norm
     ):
+        """Compute bivariate histogram for all subsets.
 
-        # Default keyword dicts
-        cbar_kws = {} if cbar_kws is None else cbar_kws.copy()
+        Parameters
+        ----------
+        estimator : Histogram
+            Histogram estimator object.
+        common_bins : bool
+            If True, use same bins across all subsets.
+        common_norm : bool
+            If True, normalize across all subsets.
 
-        # Now initialize the Histogram estimator
-        estimator = Histogram(**estimate_kws)
+        Returns
+        -------
+        histograms : dict
+            Dictionary mapping subset keys to (heights, edges) tuples.
+        all_data : pd.DataFrame
+            Complete dataset for normalization.
 
-        # Do pre-compute housekeeping related to multiple groups
+        """
+        histograms = {}
+        all_data = self.comp_data.dropna()
+
         if set(self.variables) - {"x", "y"}:
-            all_data = self.comp_data.dropna()
             if common_bins:
                 estimator.define_bin_params(
                     all_data["x"],
@@ -765,8 +1328,61 @@ class _DistributionPlotter(VectorPlotter):
         else:
             common_norm = False
 
-        # -- Determine colormap threshold and norm based on the full data
+        for sub_vars, sub_data in self.iter_data("hue", from_comp_data=True):
+            if sub_data.empty:
+                continue
 
+            heights, edges = estimator(
+                sub_data["x"],
+                sub_data["y"],
+                weights=sub_data.get("weights", None),
+            )
+
+            ax = self._get_axes(sub_vars)
+            _, inv_x = self._get_scale_transforms("x")
+            _, inv_y = self._get_scale_transforms("y")
+            x_edges, y_edges = edges
+            x_edges = inv_x(x_edges)
+            y_edges = inv_y(y_edges)
+
+            if estimator.stat != "count" and common_norm:
+                heights *= len(sub_data) / len(all_data)
+
+            key = tuple(sub_vars.items())
+            histograms[key] = (heights, (x_edges, y_edges))
+
+        return histograms, all_data
+
+    def _get_bivariate_color_levels(
+        self, estimator, common_norm, thresh, pthresh, pmax, common_bins
+    ):
+        """Determine color mapping thresholds and levels for bivariate histograms.
+
+        Parameters
+        ----------
+        estimator : Histogram
+            Histogram estimator object.
+        common_norm : bool
+            If True, normalize across all subsets.
+        thresh : float or None
+            Absolute threshold for masking.
+        pthresh : float or None
+            Percentile threshold (0-1) for masking.
+        pmax : float or None
+            Percentile maximum value for colormap scaling.
+        common_bins : bool
+            If True, use same bins across all subsets.
+
+        Returns
+        -------
+        thresh : float or None
+            Computed threshold value.
+        vmax : float or None
+            Computed maximum value for colormap.
+        common_color_norm : bool
+            Whether color normalization is shared across subsets.
+
+        """
         full_heights = []
         for _, sub_data in self.iter_data(from_comp_data=True):
             sub_heights, _ = estimator(
@@ -779,120 +1395,285 @@ class _DistributionPlotter(VectorPlotter):
         if pthresh is not None and common_color_norm:
             thresh = self._quantile_to_level(full_heights, pthresh)
 
-        plot_kws.setdefault("vmin", 0)
         if common_color_norm:
             if pmax is not None:
                 vmax = self._quantile_to_level(full_heights, pmax)
             else:
-                vmax = plot_kws.pop("vmax", max(map(np.max, full_heights)))
+                vmax = max(map(np.max, full_heights))
         else:
             vmax = None
 
-        # Get a default color
-        # (We won't follow the color cycle here, as multiple plots are unlikely)
+        return thresh, vmax, common_color_norm
+
+    def _get_bivariate_cmap(self, sub_vars, base_color, plot_kws):
+        """Get colormap for bivariate histogram visualization.
+
+        Parameters
+        ----------
+        sub_vars : dict
+            Semantic variable values for this subset.
+        base_color
+            Default color when no hue mapping.
+        plot_kws : dict
+            Plot keyword arguments.
+
+        Returns
+        -------
+        cmap : colormap
+            Matplotlib colormap for this subset.
+        artist_kws : dict
+            Updated plotting keyword arguments.
+
+        """
+        artist_kws = plot_kws.copy()
+        if "hue" in self.variables:
+            color = self._hue_map(sub_vars["hue"])
+            cmap = self._cmap_from_color(color)
+            artist_kws["cmap"] = cmap
+        else:
+            cmap = artist_kws.pop("cmap", None)
+            if isinstance(cmap, str):
+                cmap = color_palette(cmap, as_cmap=True)
+            elif cmap is None:
+                cmap = self._cmap_from_color(base_color)
+            artist_kws["cmap"] = cmap
+        return cmap, artist_kws
+
+    def _draw_bivariate_heatmap(
+        self, ax, heights, x_edges, y_edges, thresh, vmax, pmax,
+        common_color_norm, artist_kws, cbar, cbar_ax, cbar_kws
+    ):
+        """Draw bivariate histogram as a heatmap.
+
+        Parameters
+        ----------
+        ax : matplotlib Axes
+            Axes to draw on.
+        heights : ndarray
+            Histogram height values.
+        x_edges, y_edges : ndarray
+            Bin edge coordinates.
+        thresh : float or None
+            Threshold for masking values.
+        vmax : float or None
+            Maximum value for colormap scaling.
+        pmax : float or None
+            Percentile maximum value for colormap scaling.
+        common_color_norm : bool
+            Whether color normalization is shared.
+        artist_kws : dict
+            Keyword arguments for pcolormesh.
+        cbar : bool
+            Whether to add colorbar.
+        cbar_ax : matplotlib Axes or None
+            Axes to draw colorbar on.
+        cbar_kws : dict
+            Keyword arguments for colorbar.
+
+        Returns
+        -------
+        mesh : matplotlib QuadMesh
+            The pcolormesh artist.
+
+        """
+        if not common_color_norm and pmax is not None:
+            vmax = self._quantile_to_level(heights, pmax)
+        if vmax is not None:
+            artist_kws["vmax"] = vmax
+
+        if thresh is not None:
+            heights = np.ma.masked_less_equal(heights, thresh)
+
+        x_grid = any([l.get_visible() for l in ax.xaxis.get_gridlines()])
+        y_grid = any([l.get_visible() for l in ax.yaxis.get_gridlines()])
+
+        mesh = ax.pcolormesh(x_edges, y_edges, heights.T, **artist_kws)
+
+        if thresh is not None:
+            mesh.sticky_edges.x[:] = []
+            mesh.sticky_edges.y[:] = []
+
+        if cbar:
+            ax.figure.colorbar(mesh, cbar_ax, ax, **cbar_kws)
+
+        if x_grid:
+            ax.grid(True, axis="x")
+        if y_grid:
+            ax.grid(True, axis="y")
+
+        return mesh
+
+    def plot_bivariate_histogram(
+        self,
+        common_bins, common_norm,
+        thresh, pthresh, pmax,
+        color, legend,
+        cbar, cbar_ax, cbar_kws,
+        estimate_kws,
+        **plot_kws,
+    ):
+        """Plot bivariate histogram using separated computation and plotting helpers.
+
+        Parameters
+        ----------
+        See histplot documentation for parameter descriptions.
+
+        Notes
+        -----
+        This method delegates to extracted helper methods for:
+        1. Bivariate histogram computation (_compute_bivariate_histogram)
+        2. Color level determination (_get_bivariate_color_levels)
+        3. Colormap configuration (_get_bivariate_cmap)
+        4. Heatmap drawing (_draw_bivariate_heatmap)
+
+        """
+        cbar_kws = {} if cbar_kws is None else cbar_kws.copy()
+        plot_kws.setdefault("vmin", 0)
+
+        estimator = Histogram(**estimate_kws)
+
+        histograms, _ = self._compute_bivariate_histogram(
+            estimator, common_bins, common_norm
+        )
+
+        thresh, vmax, common_color_norm = self._get_bivariate_color_levels(
+            estimator, common_norm, thresh, pthresh, pmax, common_bins
+        )
+
         if color is None:
             color = "C0"
 
-        # --- Loop over data (subsets) and draw the histograms
-        for sub_vars, sub_data in self.iter_data("hue", from_comp_data=True):
-
-            if sub_data.empty:
+        for sub_vars, _ in self.iter_data("hue", from_comp_data=True):
+            key = tuple(sub_vars.items())
+            if key not in histograms:
                 continue
 
-            # Do the histogram computation
-            heights, (x_edges, y_edges) = estimator(
-                sub_data["x"],
-                sub_data["y"],
-                weights=sub_data.get("weights", None),
-            )
-
-            # Get the axes for this plot
+            heights, (x_edges, y_edges) = histograms[key]
             ax = self._get_axes(sub_vars)
+            _, artist_kws = self._get_bivariate_cmap(sub_vars, color, plot_kws)
 
-            # Invert the scale for the edges
-            _, inv_x = _get_transform_functions(ax, "x")
-            _, inv_y = _get_transform_functions(ax, "y")
-            x_edges = inv_x(x_edges)
-            y_edges = inv_y(y_edges)
-
-            # Apply scaling to normalize across groups
-            if estimator.stat != "count" and common_norm:
-                heights *= len(sub_data) / len(all_data)
-
-            # Define the specific kwargs for this artist
-            artist_kws = plot_kws.copy()
-            if "hue" in self.variables:
-                color = self._hue_map(sub_vars["hue"])
-                cmap = self._cmap_from_color(color)
-                artist_kws["cmap"] = cmap
-            else:
-                cmap = artist_kws.pop("cmap", None)
-                if isinstance(cmap, str):
-                    cmap = color_palette(cmap, as_cmap=True)
-                elif cmap is None:
-                    cmap = self._cmap_from_color(color)
-                artist_kws["cmap"] = cmap
-
-            # Set the upper norm on the colormap
-            if not common_color_norm and pmax is not None:
-                vmax = self._quantile_to_level(heights, pmax)
-            if vmax is not None:
-                artist_kws["vmax"] = vmax
-
-            # Make cells at or below the threshold transparent
-            if not common_color_norm and pthresh:
-                thresh = self._quantile_to_level(heights, pthresh)
-            if thresh is not None:
-                heights = np.ma.masked_less_equal(heights, thresh)
-
-            # pcolormesh is going to turn the grid off, but we want to keep it
-            # I'm not sure if there's a better way to get the grid state
-            x_grid = any([l.get_visible() for l in ax.xaxis.get_gridlines()])
-            y_grid = any([l.get_visible() for l in ax.yaxis.get_gridlines()])
-
-            mesh = ax.pcolormesh(
-                x_edges,
-                y_edges,
-                heights.T,
-                **artist_kws,
+            self._draw_bivariate_heatmap(
+                ax, heights, x_edges, y_edges, thresh, vmax, pmax,
+                common_color_norm, artist_kws, cbar, cbar_ax, cbar_kws
             )
-
-            # pcolormesh sets sticky edges, but we only want them if not thresholding
-            if thresh is not None:
-                mesh.sticky_edges.x[:] = []
-                mesh.sticky_edges.y[:] = []
-
-            # Add an optional colorbar
-            # Note, we want to improve this. When hue is used, it will stack
-            # multiple colorbars with redundant ticks in an ugly way.
-            # But it's going to take some work to have multiple colorbars that
-            # share ticks nicely.
-            if cbar:
-                ax.figure.colorbar(mesh, cbar_ax, ax, **cbar_kws)
-
-            # Reset the grid state
-            if x_grid:
-                ax.grid(True, axis="x")
-            if y_grid:
-                ax.grid(True, axis="y")
-
-        # --- Finalize the plot
 
         ax = self.ax if self.ax is not None else self.facets.axes.flat[0]
         self._add_axis_labels(ax)
 
         if "hue" in self.variables and legend:
-
-            # TODO if possible, I would like to move the contour
-            # intensity information into the legend too and label the
-            # iso proportions rather than the raw density values
-
-            artist_kws = {}
             artist = partial(mpl.patches.Patch)
             ax_obj = self.ax if self.ax is not None else self.facets
             self._add_legend(
-                ax_obj, artist, True, False, "layer", 1, artist_kws, {},
+                ax_obj, artist, True, False, "layer", 1, {}, {},
             )
+
+    # -------------------------------------------------------------------------------- #
+    # Univariate density helpers
+    # -------------------------------------------------------------------------------- #
+
+    def _get_density_sticky_edges(self, densities, multiple):
+        """Get sticky edges for autoscaling control.
+
+        Parameters
+        ----------
+        densities : dict or pd.DataFrame
+            Computed density data.
+        multiple : str
+            How to resolve multiple densities ("layer", "stack", "fill").
+
+        Returns
+        -------
+        sticky_support, sticky_density : tuple
+            Sticky edges for support axis and density axis.
+
+        """
+        sticky_density = (0, 1) if multiple == "fill" else (0, np.inf)
+
+        if multiple == "fill":
+            if isinstance(densities, dict):
+                if not densities:
+                    sticky_support = []
+                else:
+                    first_key = next(iter(densities.keys()))
+                    support = densities[first_key].index
+                    sticky_support = support.min(), support.max()
+            else:
+                sticky_support = densities.index.min(), densities.index.max()
+        else:
+            sticky_support = []
+
+        return sticky_support, sticky_density
+
+    def _get_density_alpha(self, fill, multiple):
+        """Determine appropriate alpha transparency for density plot.
+
+        Parameters
+        ----------
+        fill : bool
+            Whether density area is filled.
+        multiple : str
+            How to resolve multiple densities ("layer", "stack", "fill").
+
+        Returns
+        -------
+        default_alpha : float
+            Default alpha value.
+
+        """
+        if fill:
+            if multiple == "layer":
+                default_alpha = .25
+            else:
+                default_alpha = .75
+        else:
+            default_alpha = 1
+        return default_alpha
+
+    def _draw_univariate_density_curve(
+        self, ax, density, fill_from, data_variable, fill, artist_kws,
+        sticky_support, sticky_density
+    ):
+        """Draw a single univariate density curve.
+
+        Parameters
+        ----------
+        ax : matplotlib Axes
+            Axes to draw on.
+        density : pd.Series
+            Density values with support as index.
+        fill_from : array-like
+            Baseline to fill from (for stacked/filled plots).
+        data_variable : str
+            The primary data variable ("x" or "y").
+        fill : bool
+            Whether to fill the area under curve.
+        artist_kws : dict
+            Keyword arguments for plotting.
+        sticky_support, sticky_density : tuple
+            Sticky edges for autoscaling control.
+
+        Returns
+        -------
+        artist : matplotlib Artist
+            The created plot artist (PolyCollection or Line2D).
+
+        """
+        support = density.index
+        if data_variable == "x":
+            if fill:
+                artist = ax.fill_between(support, fill_from, density, **artist_kws)
+            else:
+                artist, = ax.plot(support, density, **artist_kws)
+            artist.sticky_edges.x[:] = sticky_support
+            artist.sticky_edges.y[:] = sticky_density
+        else:
+            if fill:
+                artist = ax.fill_betweenx(support, fill_from, density, **artist_kws)
+            else:
+                artist, = ax.plot(density, support, **artist_kws)
+            artist.sticky_edges.x[:] = sticky_density
+            artist.sticky_edges.y[:] = sticky_support
+        return artist
 
     def plot_univariate_density(
         self,
@@ -906,27 +1687,35 @@ class _DistributionPlotter(VectorPlotter):
         estimate_kws,
         **plot_kws,
     ):
+        """Plot univariate kernel density estimate using extracted helper methods.
 
-        # Handle conditional defaults
+        Parameters
+        ----------
+        See kdeplot documentation for parameter descriptions.
+
+        Notes
+        -----
+        This method delegates to extracted helper methods for:
+        1. Sticky edge computation (_get_density_sticky_edges)
+        2. Alpha value determination (_get_density_alpha)
+        3. Density curve drawing (_draw_univariate_density_curve)
+
+        """
         if fill is None:
             fill = multiple in ("stack", "fill")
 
-        # Preprocess the matplotlib keyword dictionaries
         if fill:
             artist = mpl.collections.PolyCollection
         else:
             artist = mpl.lines.Line2D
         plot_kws = normalize_kwargs(plot_kws, artist)
 
-        # Input checking
         _check_argument("multiple", ["layer", "stack", "fill"], multiple)
 
-        # Always share the evaluation grid when stacking
         subsets = bool(set(self.variables) - {"x", "y"})
         if subsets and multiple in ("stack", "fill"):
             common_grid = True
 
-        # Do the computation
         densities = self._compute_univariate_density(
             self.data_variable,
             common_norm,
@@ -935,86 +1724,39 @@ class _DistributionPlotter(VectorPlotter):
             warn_singular,
         )
 
-        # Adjust densities based on the `multiple` rule
         densities, baselines = self._resolve_multiple(densities, multiple)
 
-        # Control the interaction with autoscaling by defining sticky_edges
-        # i.e. we don't want autoscale margins below the density curve
-        sticky_density = (0, 1) if multiple == "fill" else (0, np.inf)
+        sticky_support, sticky_density = self._get_density_sticky_edges(
+            densities, multiple
+        )
 
-        if multiple == "fill":
-            # Filled plots should not have any margins
-            sticky_support = densities.index.min(), densities.index.max()
-        else:
-            sticky_support = []
+        default_alpha = self._get_density_alpha(fill, multiple)
+        alpha = plot_kws.pop("alpha", default_alpha)
 
-        if fill:
-            if multiple == "layer":
-                default_alpha = .25
-            else:
-                default_alpha = .75
-        else:
-            default_alpha = 1
-        alpha = plot_kws.pop("alpha", default_alpha)  # TODO make parameter?
-
-        # Now iterate through the subsets and draw the densities
-        # We go backwards so stacked densities read from top-to-bottom
         for sub_vars, _ in self.iter_data("hue", reverse=True):
-
-            # Extract the support grid and density curve for this level
             key = tuple(sub_vars.items())
             try:
                 density = densities[key]
             except KeyError:
                 continue
-            support = density.index
             fill_from = baselines[key]
 
             ax = self._get_axes(sub_vars)
-
-            if "hue" in self.variables:
-                sub_color = self._hue_map(sub_vars["hue"])
-            else:
-                sub_color = color
-
+            sub_color = self._get_subset_color(sub_vars, color)
             artist_kws = self._artist_kws(
                 plot_kws, fill, False, multiple, sub_color, alpha
             )
 
-            # Either plot a curve with observation values on the x axis
-            if "x" in self.variables:
-
-                if fill:
-                    artist = ax.fill_between(support, fill_from, density, **artist_kws)
-
-                else:
-                    artist, = ax.plot(support, density, **artist_kws)
-
-                artist.sticky_edges.x[:] = sticky_support
-                artist.sticky_edges.y[:] = sticky_density
-
-            # Or plot a curve with observation values on the y axis
-            else:
-                if fill:
-                    artist = ax.fill_betweenx(support, fill_from, density, **artist_kws)
-                else:
-                    artist, = ax.plot(density, support, **artist_kws)
-
-                artist.sticky_edges.x[:] = sticky_density
-                artist.sticky_edges.y[:] = sticky_support
-
-        # --- Finalize the plot ----
+            self._draw_univariate_density_curve(
+                ax, density, fill_from, self.data_variable, fill, artist_kws,
+                sticky_support, sticky_density
+            )
 
         ax = self.ax if self.ax is not None else self.facets.axes.flat[0]
-        default_x = default_y = ""
-        if self.data_variable == "x":
-            default_y = "Density"
-        if self.data_variable == "y":
-            default_x = "Density"
-        self._add_axis_labels(ax, default_x, default_y)
+        x_label, y_label = self._get_density_axis_labels()
+        self._finalize_distribution_plot(ax, x_label, y_label)
 
         if "hue" in self.variables and legend:
-
             if fill:
                 artist = partial(mpl.patches.Patch)
             else:
@@ -1024,6 +1766,19 @@ class _DistributionPlotter(VectorPlotter):
             self._add_legend(
                 ax_obj, artist, fill, False, multiple, alpha, plot_kws, {},
             )
+
+    def _get_density_axis_labels(self):
+        """Get default axis labels for density plots.
+
+        Returns
+        -------
+        x_label, y_label : str
+            Default labels for x and y axes.
+
+        """
+        if self.data_variable == "x":
+            return "", "Density"
+        return "Density", ""
 
     def plot_bivariate_density(
         self,
