@@ -194,6 +194,42 @@ class _RelationalPlotter(VectorPlotter):
     # TODO where best to define default parameters?
     sort = True
 
+    def _apply_transforms(self, ax, data):
+        """Apply inverse axis scaling to coordinate variables."""
+        for var in "xy":
+            _, inv = _get_transform_functions(ax, var)
+            for col in data.filter(regex=f"^{var}"):
+                data[col] = inv(data[col])
+        return data
+
+    def _get_coordinate_vectors(self, data):
+        """Extract x and y coordinate vectors from the data."""
+        empty = np.full(len(data), np.nan)
+        x = data.get("x", empty)
+        y = data.get("y", empty)
+        return x, y
+
+    def _get_legend_artist(self):
+        """Return a function to create legend artists."""
+        raise NotImplementedError("Subclasses must implement _get_legend_artist")
+
+    def _get_legend_attrs(self):
+        """Return the attribute mapping for legend entries."""
+        raise NotImplementedError("Subclasses must implement _get_legend_attrs")
+
+    def _add_legend(self, ax, kws):
+        """Add legend to the axes with appropriate semantics."""
+        if not self.legend:
+            return
+
+        legend_artist = self._get_legend_artist()
+        attrs = self._get_legend_attrs()
+        self.add_legend_data(ax, legend_artist, kws, attrs)
+        handles, _ = ax.get_legend_handles_labels()
+        if handles:
+            legend = ax.legend(title=self.legend_title)
+            adjust_legend_subtitles(legend)
+
 
 class _LinePlotter(_RelationalPlotter):
 
@@ -226,158 +262,157 @@ class _LinePlotter(_RelationalPlotter):
 
         self.legend = legend
 
-    def plot(self, ax, kws):
-        """Draw the plot onto an axes, passing matplotlib kwargs."""
+    def _get_legend_artist(self):
+        """Return a function to create legend artists for lines."""
+        return partial(mpl.lines.Line2D, xdata=[], ydata=[])
 
-        # Draw a test plot, using the passed in kwargs. The goal here is to
-        # honor both (a) the current state of the plot cycler and (b) the
-        # specified kwargs on all the lines we will draw, overriding when
-        # relevant with the data semantics. Note that we won't cycle
-        # internally; in other words, if `hue` is not used, all elements will
-        # have the same color, but they will have the color that you would have
-        # gotten from the corresponding matplotlib function, and calling the
-        # function will advance the axes property cycle.
+    def _get_legend_attrs(self):
+        """Return the attribute mapping for line plot legend entries."""
+        return {"hue": "color", "size": "linewidth", "style": None}
 
+    def _prepare_plot_kwargs(self, kws):
+        """Prepare and normalize matplotlib plot kwargs."""
         kws = normalize_kwargs(kws, mpl.lines.Line2D)
         kws.setdefault("markeredgewidth", 0.75)
         kws.setdefault("markeredgecolor", "w")
+        return kws
 
-        # Set default error kwargs
+    def _get_error_kwargs(self):
+        """Prepare error bar/band kwargs with defaults."""
         err_kws = self.err_kws.copy()
         if self.err_style == "band":
             err_kws.setdefault("alpha", .2)
-        elif self.err_style == "bars":
-            pass
-        elif self.err_style is not None:
+        elif self.err_style not in ("bars", None):
             err = "`err_style` must be 'band' or 'bars', not {}"
             raise ValueError(err.format(self.err_style))
+        return err_kws
 
-        # Initialize the aggregation object
+    def _get_aggregator(self):
+        """Initialize and return the appropriate aggregator object."""
         weighted = "weight" in self.plot_data
-        agg = (WeightedAggregator if weighted else EstimateAggregator)(
+        agg_class = WeightedAggregator if weighted else EstimateAggregator
+        return agg_class(
             self.estimator, self.errorbar, n_boot=self.n_boot, seed=self.seed,
         )
 
-        # TODO abstract variable to aggregate over here-ish. Better name?
+    def _validate_orientation(self):
+        """Validate and return orientation information."""
         orient = self.orient
         if orient not in {"x", "y"}:
             err = f"`orient` must be either 'x' or 'y', not {orient!r}."
             raise ValueError(err)
         other = {"x": "y", "y": "x"}[orient]
+        return orient, other
 
-        # TODO How to handle NA? We don't want NA to propagate through to the
-        # estimate/CI when some values are present, but we would also like
-        # matplotlib to show "gaps" in the line when all values are missing.
-        # This is straightforward absent aggregation, but complicated with it.
-        # If we want to use nas, we need to conditionalize dropna in iter_data.
+    def _sort_subset(self, sub_data, orient, other):
+        """Sort data subset if needed."""
+        if self.sort:
+            sort_vars = ["units", orient, other]
+            sort_cols = [var for var in sort_vars if var in self.variables]
+            sub_data = sub_data.sort_values(sort_cols)
+        return sub_data
 
-        # Loop over the semantic subsets and add to the plot
+    def _aggregate_subset(self, sub_data, orient, other, agg):
+        """Apply aggregation to the data subset."""
+        if (
+            self.estimator is not None
+            and sub_data[orient].value_counts().max() > 1
+        ):
+            if "units" in self.variables:
+                err = "estimator must be None when specifying units"
+                raise ValueError(err)
+            grouped = sub_data.groupby(orient, sort=self.sort)
+            sub_data = (
+                grouped
+                .apply(agg, other, **groupby_apply_include_groups(False))
+                .reset_index()
+            )
+        else:
+            sub_data[f"{other}min"] = np.nan
+            sub_data[f"{other}max"] = np.nan
+        return sub_data
+
+    def _draw_main_lines(self, ax, sub_data, kws):
+        """Draw the main line(s) for the data subset."""
+        if "units" in self.variables:
+            lines = []
+            for _, unit_data in sub_data.groupby("units"):
+                lines.extend(ax.plot(unit_data["x"], unit_data["y"], **kws))
+        else:
+            lines = ax.plot(sub_data["x"], sub_data["y"], **kws)
+        return lines
+
+    def _apply_semantics_to_lines(self, lines, sub_vars):
+        """Apply hue, size, and style semantics to the drawn lines."""
+        for line in lines:
+            if "hue" in sub_vars:
+                line.set_color(self._hue_map(sub_vars["hue"]))
+            if "size" in sub_vars:
+                line.set_linewidth(self._size_map(sub_vars["size"]))
+            if "style" in sub_vars:
+                attributes = self._style_map(sub_vars["style"])
+                if "dashes" in attributes:
+                    line.set_dashes(attributes["dashes"])
+                if "marker" in attributes:
+                    line.set_marker(attributes["marker"])
+
+    def _draw_error_visualization(
+        self, ax, sub_data, orient, other, err_kws, line_color, line_alpha, line_capstyle
+    ):
+        """Draw error bars or bands for aggregated data."""
+        if self.estimator is None or self.errorbar is None:
+            return
+
+        if self.err_style == "band":
+            func = {"x": ax.fill_between, "y": ax.fill_betweenx}[orient]
+            func(
+                sub_data[orient],
+                sub_data[f"{other}min"], sub_data[f"{other}max"],
+                color=line_color, **err_kws
+            )
+
+        elif self.err_style == "bars":
+            error_param = {
+                f"{other}err": (
+                    sub_data[other] - sub_data[f"{other}min"],
+                    sub_data[f"{other}max"] - sub_data[other],
+                )
+            }
+            ebars = ax.errorbar(
+                sub_data["x"], sub_data["y"], **error_param,
+                linestyle="", color=line_color, alpha=line_alpha,
+                **err_kws
+            )
+            for obj in ebars.get_children():
+                if isinstance(obj, mpl.collections.LineCollection):
+                    obj.set_capstyle(line_capstyle)
+
+    def plot(self, ax, kws):
+        """Draw the plot onto an axes, passing matplotlib kwargs."""
+
+        kws = self._prepare_plot_kwargs(kws)
+        err_kws = self._get_error_kwargs()
+        agg = self._get_aggregator()
+        orient, other = self._validate_orientation()
+
         grouping_vars = "hue", "size", "style"
         for sub_vars, sub_data in self.iter_data(grouping_vars, from_comp_data=True):
+            sub_data = self._sort_subset(sub_data, orient, other)
+            sub_data = self._aggregate_subset(sub_data, orient, other, agg)
+            sub_data = self._apply_transforms(ax, sub_data)
 
-            if self.sort:
-                sort_vars = ["units", orient, other]
-                sort_cols = [var for var in sort_vars if var in self.variables]
-                sub_data = sub_data.sort_values(sort_cols)
+            lines = self._draw_main_lines(ax, sub_data, kws)
+            self._apply_semantics_to_lines(lines, sub_vars)
 
-            if (
-                self.estimator is not None
-                and sub_data[orient].value_counts().max() > 1
-            ):
-                if "units" in self.variables:
-                    # TODO eventually relax this constraint
-                    err = "estimator must be None when specifying units"
-                    raise ValueError(err)
-                grouped = sub_data.groupby(orient, sort=self.sort)
-                # Could pass as_index=False instead of reset_index,
-                # but that fails on a corner case with older pandas.
-                sub_data = (
-                    grouped
-                    .apply(agg, other, **groupby_apply_include_groups(False))
-                    .reset_index()
+            line = lines[-1] if lines else None
+            if line:
+                self._draw_error_visualization(
+                    ax, sub_data, orient, other, err_kws,
+                    line.get_color(), line.get_alpha(), line.get_solid_capstyle()
                 )
-            else:
-                sub_data[f"{other}min"] = np.nan
-                sub_data[f"{other}max"] = np.nan
 
-            # Apply inverse axis scaling
-            for var in "xy":
-                _, inv = _get_transform_functions(ax, var)
-                for col in sub_data.filter(regex=f"^{var}"):
-                    sub_data[col] = inv(sub_data[col])
-
-            # --- Draw the main line(s)
-
-            if "units" in self.variables:   # XXX why not add to grouping variables?
-                lines = []
-                for _, unit_data in sub_data.groupby("units"):
-                    lines.extend(ax.plot(unit_data["x"], unit_data["y"], **kws))
-            else:
-                lines = ax.plot(sub_data["x"], sub_data["y"], **kws)
-
-            for line in lines:
-
-                if "hue" in sub_vars:
-                    line.set_color(self._hue_map(sub_vars["hue"]))
-
-                if "size" in sub_vars:
-                    line.set_linewidth(self._size_map(sub_vars["size"]))
-
-                if "style" in sub_vars:
-                    attributes = self._style_map(sub_vars["style"])
-                    if "dashes" in attributes:
-                        line.set_dashes(attributes["dashes"])
-                    if "marker" in attributes:
-                        line.set_marker(attributes["marker"])
-
-            line_color = line.get_color()
-            line_alpha = line.get_alpha()
-            line_capstyle = line.get_solid_capstyle()
-
-            # --- Draw the confidence intervals
-
-            if self.estimator is not None and self.errorbar is not None:
-
-                # TODO handling of orientation will need to happen here
-
-                if self.err_style == "band":
-
-                    func = {"x": ax.fill_between, "y": ax.fill_betweenx}[orient]
-                    func(
-                        sub_data[orient],
-                        sub_data[f"{other}min"], sub_data[f"{other}max"],
-                        color=line_color, **err_kws
-                    )
-
-                elif self.err_style == "bars":
-
-                    error_param = {
-                        f"{other}err": (
-                            sub_data[other] - sub_data[f"{other}min"],
-                            sub_data[f"{other}max"] - sub_data[other],
-                        )
-                    }
-                    ebars = ax.errorbar(
-                        sub_data["x"], sub_data["y"], **error_param,
-                        linestyle="", color=line_color, alpha=line_alpha,
-                        **err_kws
-                    )
-
-                    # Set the capstyle properly on the error bars
-                    for obj in ebars.get_children():
-                        if isinstance(obj, mpl.collections.LineCollection):
-                            obj.set_capstyle(line_capstyle)
-
-        # Finalize the axes details
         self._add_axis_labels(ax)
-        if self.legend:
-            legend_artist = partial(mpl.lines.Line2D, xdata=[], ydata=[])
-            attrs = {"hue": "color", "size": "linewidth", "style": None}
-            self.add_legend_data(ax, legend_artist, kws, attrs)
-            handles, _ = ax.get_legend_handles_labels()
-            if handles:
-                legend = ax.legend(title=self.legend_title)
-                adjust_legend_subtitles(legend)
+        self._add_legend(ax, kws)
 
 
 class _ScatterPlotter(_RelationalPlotter):
@@ -397,48 +432,43 @@ class _ScatterPlotter(_RelationalPlotter):
 
         self.legend = legend
 
-    def plot(self, ax, kws):
+    def _get_legend_artist(self):
+        """Return a function to create legend artists for scatter plots."""
+        return _scatter_legend_artist
 
-        # --- Determine the visual attributes of the plot
+    def _get_legend_attrs(self):
+        """Return the attribute mapping for scatter plot legend entries."""
+        return {"hue": "color", "size": "s", "style": None}
 
-        data = self.comp_data.dropna()
-        if data.empty:
-            return
-
+    def _prepare_plot_kwargs(self, ax, kws):
+        """Prepare and normalize matplotlib scatter kwargs."""
         kws = normalize_kwargs(kws, mpl.collections.PathCollection)
 
-        # Define the vectors of x and y positions
-        empty = np.full(len(data), np.nan)
-        x = data.get("x", empty)
-        y = data.get("y", empty)
-
-        # Apply inverse scaling to the coordinate variables
-        _, inv_x = _get_transform_functions(ax, "x")
-        _, inv_y = _get_transform_functions(ax, "y")
-        x, y = inv_x(x), inv_y(y)
-
         if "style" in self.variables:
-            # Use a representative marker so scatter sets the edgecolor
-            # properly for line art markers. We currently enforce either
-            # all or none line art so this works.
             example_level = self._style_map.levels[0]
             example_marker = self._style_map(example_level, "marker")
             kws.setdefault("marker", example_marker)
 
-        # Conditionally set the marker edgecolor based on whether the marker is "filled"
-        # See https://github.com/matplotlib/matplotlib/issues/17849 for context
         m = kws.get("marker", mpl.rcParams.get("marker", "o"))
         if not isinstance(m, mpl.markers.MarkerStyle):
-            # TODO in more recent matplotlib (which?) can pass a MarkerStyle here
             m = mpl.markers.MarkerStyle(m)
         if m.is_filled():
             kws.setdefault("edgecolor", "w")
 
-        # Draw the scatter plot
-        points = ax.scatter(x=x, y=y, **kws)
+        return kws
 
-        # Apply the mapping from semantic variables to artist attributes
+    def _get_transformed_coordinates(self, ax, data):
+        """Get x, y coordinates with axis transforms applied."""
+        x, y = self._get_coordinate_vectors(data)
 
+        _, inv_x = _get_transform_functions(ax, "x")
+        _, inv_y = _get_transform_functions(ax, "y")
+        x, y = inv_x(x), inv_y(y)
+
+        return x, y
+
+    def _apply_semantics_to_points(self, points, data):
+        """Apply hue, size, and style semantics to the scatter points."""
         if "hue" in self.variables:
             points.set_facecolors(self._hue_map(data["hue"]))
 
@@ -449,23 +479,31 @@ class _ScatterPlotter(_RelationalPlotter):
             p = [self._style_map(val, "path") for val in data["style"]]
             points.set_paths(p)
 
-        # Apply dependent default attributes
-
+    def _apply_default_attributes(self, points, kws):
+        """Apply default attributes like linewidth if not specified."""
         if "linewidth" not in kws:
             sizes = points.get_sizes()
             linewidth = .08 * np.sqrt(np.percentile(sizes, 10))
             points.set_linewidths(linewidth)
             kws["linewidth"] = linewidth
 
-        # Finalize the axes details
+    def plot(self, ax, kws):
+        """Draw the scatter plot onto an axes, passing matplotlib kwargs."""
+
+        data = self.comp_data.dropna()
+        if data.empty:
+            return
+
+        kws = self._prepare_plot_kwargs(ax, kws)
+        x, y = self._get_transformed_coordinates(ax, data)
+
+        points = ax.scatter(x=x, y=y, **kws)
+
+        self._apply_semantics_to_points(points, data)
+        self._apply_default_attributes(points, kws)
+
         self._add_axis_labels(ax)
-        if self.legend:
-            attrs = {"hue": "color", "size": "s", "style": None}
-            self.add_legend_data(ax, _scatter_legend_artist, kws, attrs)
-            handles, _ = ax.get_legend_handles_labels()
-            if handles:
-                legend = ax.legend(title=self.legend_title)
-                adjust_legend_subtitles(legend)
+        self._add_legend(ax, kws)
 
 
 def lineplot(
@@ -697,6 +735,172 @@ Examples
 )
 
 
+def _get_plotter_kind(kind):
+    """Get Plotter class and plot function for a given relplot kind."""
+    if kind == "scatter":
+        return _ScatterPlotter, scatterplot, "markers"
+    elif kind == "line":
+        return _LinePlotter, lineplot, "dashes"
+    else:
+        err = f"Plot kind {kind} not recognized"
+        raise ValueError(err)
+
+
+def _initialize_plotter(Plotter, kind, data, variables, legend, markers, dashes):
+    """Initialize plotter with semantic mappings."""
+    if kind == "line":
+        dashes = True if dashes is None else dashes
+    else:
+        markers = True if markers is None else markers
+
+    p = Plotter(data=data, variables=variables, legend=legend)
+    return p
+
+
+def _map_semantics(plotter, palette, hue_order, hue_norm,
+                    sizes, size_order, size_norm, markers, dashes, style_order):
+    """Map hue, size, and style semantics."""
+    plotter.map_hue(palette=palette, order=hue_order, norm=hue_norm)
+    plotter.map_size(sizes=sizes, order=size_order, norm=size_norm)
+    plotter.map_style(markers=markers, dashes=dashes, order=style_order)
+
+
+def _extract_semantic_mappings(plotter, kind, markers, dashes):
+    """Extract semantic mappings from plotter for use in facet plotting."""
+    # Extract hue mapping
+    if "hue" in plotter.variables:
+        palette = plotter._hue_map.lookup_table
+        hue_order = plotter._hue_map.levels
+        hue_norm = plotter._hue_map.norm
+    else:
+        palette = hue_order = hue_norm = None
+
+    # Extract size mapping
+    if "size" in plotter.variables:
+        sizes = plotter._size_map.lookup_table
+        size_order = plotter._size_map.levels
+        size_norm = plotter._size_map.norm
+    else:
+        sizes = size_order = size_norm = None
+
+    # Extract style mapping
+    if "style" in plotter.variables:
+        style_order = plotter._style_map.levels
+        # Check if marker attribute exists in the lookup table (scatter uses markers)
+        example_key = next(iter(plotter._style_map.lookup_table.keys()), None)
+        has_marker = example_key is not None and "marker" in plotter._style_map.lookup_table.get(example_key, {})
+        
+        if markers or (kind == "scatter" and has_marker):
+            markers = {k: plotter._style_map(k, "marker") for k in style_order}
+        else:
+            markers = None
+        if dashes or (kind == "line" and dashes is not False):
+            dashes = {k: plotter._style_map(k, "dashes") for k in style_order}
+        else:
+            dashes = None
+    else:
+        markers = dashes = style_order = None
+
+    return dict(
+        palette=palette, hue_order=hue_order, hue_norm=hue_norm,
+        sizes=sizes, size_order=size_order, size_norm=size_norm,
+        markers=markers, dashes=dashes, style_order=style_order,
+    )
+
+
+def _build_plot_kws(semantic_mappings, kwargs, kind):
+    """Build keyword arguments for the plot function."""
+    plot_kws = semantic_mappings.copy()
+    plot_kws["legend"] = False
+    plot_kws.update(kwargs)
+    if kind == "scatter":
+        plot_kws.pop("dashes", None)
+    return plot_kws
+
+
+def _prepare_facet_data(plotter, grid_vars, kind):
+    """Prepare data structure for facet plotting."""
+    data = grid_vars.pop("data")
+    plotter.assign_variables(data, grid_vars)
+
+    # Only keep the actual plot variables (x, y, hue, size, style, units, weight)
+    plot_vars = ["x", "y", "hue", "size", "style", "units", "weight"]
+    plot_variables = {v: f"_{v}" for v in plotter.variables if v in plot_vars}
+    if "weight" in plot_variables:
+        plot_variables["weights"] = plot_variables.pop("weight")
+
+    # Handle faceting variable renaming
+    facet_vars = ["row", "col"]
+    for var in facet_vars:
+        if var in plotter.variables and plotter.variables[var] is None:
+            plotter.variables[var] = f"_{var}_"
+    
+    # Only keep non-None values for FacetGrid kwargs
+    grid_kws = {}
+    for v in facet_vars:
+        val = plotter.variables.get(v)
+        if val is not None:
+            grid_kws[v] = val
+
+    # Build renaming dict: rename all variables with underscore prefix, use original for faceting
+    new_cols = {}
+    for internal_var in plotter.variables:
+        if internal_var in facet_vars:
+            # For facet variables, rename to the original column name that FacetGrid expects
+            new_cols[internal_var] = plotter.variables[internal_var]
+        else:
+            new_cols[internal_var] = f"_{internal_var}"
+    full_data = plotter.plot_data.rename(columns=new_cols)
+
+    return full_data, grid_kws, plot_variables
+
+
+def _get_legend_config(kind, kwargs):
+    """Get legend configuration parameters."""
+    keys = ["c", "color", "alpha", "m", "marker"]
+    if kind == "scatter":
+        legend_artist = _scatter_legend_artist
+        keys += ["s", "facecolor", "fc", "edgecolor", "ec", "linewidth", "lw"]
+        size_attr = "s"
+    else:
+        legend_artist = partial(mpl.lines.Line2D, xdata=[], ydata=[])
+        keys += [
+            "markersize", "ms",
+            "markeredgewidth", "mew",
+            "markeredgecolor", "mec",
+            "linestyle", "ls",
+            "linewidth", "lw",
+        ]
+        size_attr = "linewidth"
+
+    common_kws = {k: v for k, v in kwargs.items() if k in keys}
+    attrs = {"hue": "color", "size": size_attr, "style": None}
+
+    return legend_artist, common_kws, attrs
+
+
+def _finalize_facet_data(g, plotter, data, x, y):
+    """Finalize facet data with original column names."""
+    orig_cols = {
+        f"_{k}": f"_{k}_" if v is None else v for k, v in plotter.variables.items()
+    }
+    grid_data = g.data.rename(columns=orig_cols)
+
+    if data is not None and (x is not None or y is not None):
+        if not isinstance(data, pd.DataFrame):
+            data = pd.DataFrame(data)
+        g.data = pd.merge(
+            data,
+            grid_data[grid_data.columns.difference(data.columns)],
+            left_index=True,
+            right_index=True,
+        )
+    else:
+        g.data = grid_data
+
+    return g
+
+
 def relplot(
     data=None, *,
     x=None, y=None, hue=None, size=None, style=None, units=None, weights=None,
@@ -708,21 +912,7 @@ def relplot(
     **kwargs
 ):
 
-    if kind == "scatter":
-
-        Plotter = _ScatterPlotter
-        func = scatterplot
-        markers = True if markers is None else markers
-
-    elif kind == "line":
-
-        Plotter = _LinePlotter
-        func = lineplot
-        dashes = True if dashes is None else dashes
-
-    else:
-        err = f"Plot kind {kind} not recognized"
-        raise ValueError(err)
+    Plotter, func, style_param = _get_plotter_kind(kind)
 
     # Check for attempt to plot onto specific axes and warn
     if "ax" in kwargs:
@@ -745,84 +935,33 @@ def relplot(
         if weights is not None:
             msg = "The `weights` parameter has no effect with kind='scatter'."
             warnings.warn(msg, stacklevel=2)
-    p = Plotter(
-        data=data,
-        variables=variables,
-        legend=legend,
-    )
-    p.map_hue(palette=palette, order=hue_order, norm=hue_norm)
-    p.map_size(sizes=sizes, order=size_order, norm=size_norm)
-    p.map_style(markers=markers, dashes=dashes, order=style_order)
 
-    # Extract the semantic mappings
-    if "hue" in p.variables:
-        palette = p._hue_map.lookup_table
-        hue_order = p._hue_map.levels
-        hue_norm = p._hue_map.norm
+    # Set defaults for markers/dashes based on plot kind
+    if kind == "line":
+        _dashes = True if dashes is None else dashes
+        _markers = markers
     else:
-        palette = hue_order = hue_norm = None
+        _markers = True if markers is None else markers
+        _dashes = dashes
 
-    if "size" in p.variables:
-        sizes = p._size_map.lookup_table
-        size_order = p._size_map.levels
-        size_norm = p._size_map.norm
+    p = _initialize_plotter(Plotter, kind, data, variables, legend, _markers, _dashes)
+    _map_semantics(p, palette, hue_order, hue_norm, sizes, size_order, size_norm,
+                   _markers, _dashes, style_order)
 
-    if "style" in p.variables:
-        style_order = p._style_map.levels
-        if markers:
-            markers = {k: p._style_map(k, "marker") for k in style_order}
-        else:
-            markers = None
-        if dashes:
-            dashes = {k: p._style_map(k, "dashes") for k in style_order}
-        else:
-            dashes = None
-    else:
-        markers = dashes = style_order = None
-
-    # Now extract the data that would be used to draw a single plot
-    variables = p.variables
+    semantic_mappings = _extract_semantic_mappings(p, kind, _markers, _dashes)
     plot_data = p.plot_data
 
-    # Define the common plotting parameters
-    plot_kws = dict(
-        palette=palette, hue_order=hue_order, hue_norm=hue_norm,
-        sizes=sizes, size_order=size_order, size_norm=size_norm,
-        markers=markers, dashes=dashes, style_order=style_order,
-        legend=False,
-    )
-    plot_kws.update(kwargs)
-    if kind == "scatter":
-        plot_kws.pop("dashes")
+    plot_kws = _build_plot_kws(semantic_mappings, kwargs, kind)
 
     # Add the grid semantics onto the plotter
     grid_variables = dict(
-        x=x, y=y, row=row, col=col, hue=hue, size=size, style=style,
+        data=data, x=x, y=y, row=row, col=col, hue=hue, size=size, style=style,
     )
     if kind == "line":
-        grid_variables.update(units=units, weights=weights)
-    p.assign_variables(data, grid_variables)
+        grid_variables.update(units=units, weight=weights)
 
-    # Define the named variables for plotting on each facet
-    # Rename the variables with a leading underscore to avoid
-    # collisions with faceting variable names
-    plot_variables = {v: f"_{v}" for v in variables}
-    if "weight" in plot_variables:
-        plot_variables["weights"] = plot_variables.pop("weight")
+    full_data, grid_kws, plot_variables = _prepare_facet_data(p, grid_variables, kind)
     plot_kws.update(plot_variables)
-
-    # Pass the row/col variables to FacetGrid with their original
-    # names so that the axes titles render correctly
-    for var in ["row", "col"]:
-        # Handle faceting variables that lack name information
-        if var in p.variables and p.variables[var] is None:
-            p.variables[var] = f"_{var}_"
-    grid_kws = {v: p.variables.get(v) for v in ["row", "col"]}
-
-    # Rename the columns of the plot_data structure appropriately
-    new_cols = plot_variables.copy()
-    new_cols.update(grid_kws)
-    full_data = p.plot_data.rename(columns=new_cols)
 
     # Set up the FacetGrid object
     facet_kws = {} if facet_kws is None else facet_kws.copy()
@@ -838,39 +977,11 @@ def relplot(
     g.map_dataframe(func, **plot_kws)
 
     # Label the axes, using the original variables
-    # Pass "" when the variable name is None to overwrite internal variables
-    g.set_axis_labels(variables.get("x") or "", variables.get("y") or "")
+    g.set_axis_labels(p.variables.get("x") or "", p.variables.get("y") or "")
 
     if legend:
-        # Replace the original plot data so the legend uses numeric data with
-        # the correct type, since we force a categorical mapping above.
         p.plot_data = plot_data
-
-        # Handle the additional non-semantic keyword arguments out here.
-        # We're selective because some kwargs may be seaborn function specific
-        # and not relevant to the matplotlib artists going into the legend.
-        # Ideally, we will have a better solution where we don't need to re-make
-        # the legend out here and will have parity with the axes-level functions.
-        keys = ["c", "color", "alpha", "m", "marker"]
-        if kind == "scatter":
-            legend_artist = _scatter_legend_artist
-            keys += ["s", "facecolor", "fc", "edgecolor", "ec", "linewidth", "lw"]
-        else:
-            legend_artist = partial(mpl.lines.Line2D, xdata=[], ydata=[])
-            keys += [
-                "markersize", "ms",
-                "markeredgewidth", "mew",
-                "markeredgecolor", "mec",
-                "linestyle", "ls",
-                "linewidth", "lw",
-            ]
-
-        common_kws = {k: v for k, v in kwargs.items() if k in keys}
-        attrs = {"hue": "color", "style": None}
-        if kind == "scatter":
-            attrs["size"] = "s"
-        elif kind == "line":
-            attrs["size"] = "linewidth"
+        legend_artist, common_kws, attrs = _get_legend_config(kind, kwargs)
         p.add_legend_data(g.axes.flat[0], legend_artist, common_kws, attrs)
         if p.legend_data:
             g.add_legend(legend_data=p.legend_data,
@@ -878,23 +989,7 @@ def relplot(
                          title=p.legend_title,
                          adjust_subtitles=True)
 
-    # Rename the columns of the FacetGrid's `data` attribute
-    # to match the original column names
-    orig_cols = {
-        f"_{k}": f"_{k}_" if v is None else v for k, v in variables.items()
-    }
-    grid_data = g.data.rename(columns=orig_cols)
-    if data is not None and (x is not None or y is not None):
-        if not isinstance(data, pd.DataFrame):
-            data = pd.DataFrame(data)
-        g.data = pd.merge(
-            data,
-            grid_data[grid_data.columns.difference(data.columns)],
-            left_index=True,
-            right_index=True,
-        )
-    else:
-        g.data = grid_data
+    g = _finalize_facet_data(g, p, data, x, y)
 
     return g
 
