@@ -176,7 +176,6 @@ ax : matplotlib Axes
 
 )
 
-
 _param_docs = DocstringComponents.from_nested_components(
     core=_core_docs["params"],
     facets=DocstringComponents(_facet_docs),
@@ -186,6 +185,7 @@ _param_docs = DocstringComponents.from_nested_components(
 
 
 class _RelationalPlotter(VectorPlotter):
+    """Base class for relational plotters with shared functionality."""
 
     wide_structure = {
         "x": "@index", "y": "@values", "hue": "@columns", "style": "@columns",
@@ -194,8 +194,33 @@ class _RelationalPlotter(VectorPlotter):
     # TODO where best to define default parameters?
     sort = True
 
+    def _get_plot_kwargs(self, ax, kws, artist_type):
+        """Normalize and set default kwargs for matplotlib artists."""
+        kws = normalize_kwargs(kws, artist_type)
+        return kws
+
+    def _apply_inverse_transform(self, ax, data):
+        """Apply inverse axis scaling to coordinate variables."""
+        for var in "xy":
+            _, inv = _get_transform_functions(ax, var)
+            for col in data.filter(regex=f"^{var}"):
+                data[col] = inv(data[col])
+        return data
+
+    def _add_legend(self, ax, legend_artist, kws, attrs):
+        """Add legend to the plot if requested."""
+        if not self.legend:
+            return
+
+        self.add_legend_data(ax, legend_artist, kws, attrs)
+        handles, _ = ax.get_legend_handles_labels()
+        if handles:
+            legend = ax.legend(title=self.legend_title)
+            adjust_legend_subtitles(legend)
+
 
 class _LinePlotter(_RelationalPlotter):
+    """Plotter for drawing line plots with semantic mappings."""
 
     _legend_attributes = ["color", "linewidth", "marker", "dashes"]
 
@@ -205,7 +230,6 @@ class _LinePlotter(_RelationalPlotter):
         estimator=None, n_boot=None, seed=None, errorbar=None,
         sort=True, orient="x", err_style=None, err_kws=None, legend=None
     ):
-
         # TODO this is messy, we want the mapping to be agnostic about
         # the kind of plot to draw, but for the time being we need to set
         # this information so the SizeMapping can use it
@@ -226,24 +250,17 @@ class _LinePlotter(_RelationalPlotter):
 
         self.legend = legend
 
-    def plot(self, ax, kws):
-        """Draw the plot onto an axes, passing matplotlib kwargs."""
+    def _validate_orient(self):
+        """Validate the orientation parameter."""
+        if self.orient not in {"x", "y"}:
+            err = f"`orient` must be either 'x' or 'y', not {self.orient!r}."
+            raise ValueError(err)
+        return {"x": "y", "y": "x"}[self.orient]
 
-        # Draw a test plot, using the passed in kwargs. The goal here is to
-        # honor both (a) the current state of the plot cycler and (b) the
-        # specified kwargs on all the lines we will draw, overriding when
-        # relevant with the data semantics. Note that we won't cycle
-        # internally; in other words, if `hue` is not used, all elements will
-        # have the same color, but they will have the color that you would have
-        # gotten from the corresponding matplotlib function, and calling the
-        # function will advance the axes property cycle.
-
-        kws = normalize_kwargs(kws, mpl.lines.Line2D)
-        kws.setdefault("markeredgewidth", 0.75)
-        kws.setdefault("markeredgecolor", "w")
-
-        # Set default error kwargs
+    def _validate_err_style(self):
+        """Validate and configure error style parameters."""
         err_kws = self.err_kws.copy()
+
         if self.err_style == "band":
             err_kws.setdefault("alpha", .2)
         elif self.err_style == "bars":
@@ -252,140 +269,189 @@ class _LinePlotter(_RelationalPlotter):
             err = "`err_style` must be 'band' or 'bars', not {}"
             raise ValueError(err.format(self.err_style))
 
-        # Initialize the aggregation object
+        return err_kws
+
+    def _create_aggregator(self):
+        """Create the appropriate data aggregator based on configuration."""
         weighted = "weight" in self.plot_data
-        agg = (WeightedAggregator if weighted else EstimateAggregator)(
+        return (WeightedAggregator if weighted else EstimateAggregator)(
             self.estimator, self.errorbar, n_boot=self.n_boot, seed=self.seed,
         )
 
-        # TODO abstract variable to aggregate over here-ish. Better name?
-        orient = self.orient
-        if orient not in {"x", "y"}:
-            err = f"`orient` must be either 'x' or 'y', not {orient!r}."
+    def _sort_data(self, data):
+        """Sort data by orientation and other relevant variables."""
+        if not self.sort:
+            return data
+
+        other = self._validate_orient()
+        sort_vars = ["units", self.orient, other]
+        sort_cols = [var for var in sort_vars if var in self.variables]
+        return data.sort_values(sort_cols)
+
+    def _aggregate_data(self, data, agg, orient):
+        """Aggregate data if estimator is specified and needed."""
+        needs_aggregation = (
+            self.estimator is not None
+            and data[orient].value_counts().max() > 1
+        )
+
+        if not needs_aggregation:
+            other = {"x": "y", "y": "x"}[orient]
+            data[f"{other}min"] = np.nan
+            data[f"{other}max"] = np.nan
+            return data
+
+        if "units" in self.variables:
+            err = "estimator must be None when specifying units"
             raise ValueError(err)
+
+        grouped = data.groupby(orient, sort=self.sort)
         other = {"x": "y", "y": "x"}[orient]
+        return (
+            grouped
+            .apply(agg, other, **groupby_apply_include_groups(False))
+            .reset_index()
+        )
 
-        # TODO How to handle NA? We don't want NA to propagate through to the
-        # estimate/CI when some values are present, but we would also like
-        # matplotlib to show "gaps" in the line when all values are missing.
-        # This is straightforward absent aggregation, but complicated with it.
-        # If we want to use nas, we need to conditionalize dropna in iter_data.
+    def _draw_main_lines(self, ax, data, kws, sub_vars):
+        """Draw the main line(s) for a semantic subset."""
+        if "units" in self.variables:
+            lines = []
+            for _, unit_data in data.groupby("units"):
+                lines.extend(ax.plot(unit_data["x"], unit_data["y"], **kws))
+        else:
+            lines = ax.plot(data["x"], data["y"], **kws)
 
-        # Loop over the semantic subsets and add to the plot
+        return lines
+
+    def _apply_line_attributes(self, lines, sub_vars):
+        """Apply semantic mappings to line attributes."""
+        for line in lines:
+            if "hue" in sub_vars:
+                line.set_color(self._hue_map(sub_vars["hue"]))
+
+            if "size" in sub_vars:
+                line.set_linewidth(self._size_map(sub_vars["size"]))
+
+            if "style" in sub_vars:
+                attributes = self._style_map(sub_vars["style"])
+                if "dashes" in attributes:
+                    line.set_dashes(attributes["dashes"])
+                if "marker" in attributes:
+                    line.set_marker(attributes["marker"])
+
+    def _get_line_properties(self, lines):
+        """Extract visual properties from the last drawn line."""
+        line = lines[-1] if lines else None
+        if line is None:
+            return None, None, None
+        return line.get_color(), line.get_alpha(), line.get_solid_capstyle()
+
+    def _draw_error_bands(self, ax, data, orient, line_color, err_kws):
+        """Draw error bands for confidence intervals."""
+        other = {"x": "y", "y": "x"}[orient]
+        func = {"x": ax.fill_between, "y": ax.fill_betweenx}[orient]
+        func(
+            data[orient],
+            data[f"{other}min"], data[f"{other}max"],
+            color=line_color, **err_kws
+        )
+
+    def _draw_error_bars(self, ax, data, orient, line_color, line_alpha,
+                         line_capstyle, err_kws):
+        """Draw error bars for confidence intervals."""
+        other = {"x": "y", "y": "x"}[orient]
+        error_param = {
+            f"{other}err": (
+                data[other] - data[f"{other}min"],
+                data[f"{other}max"] - data[other],
+            )
+        }
+        ebars = ax.errorbar(
+            data["x"], data["y"], **error_param,
+            linestyle="", color=line_color, alpha=line_alpha,
+            **err_kws
+        )
+
+        # Set the capstyle properly on the error bars
+        for obj in ebars.get_children():
+            if isinstance(obj, mpl.collections.LineCollection):
+                obj.set_capstyle(line_capstyle)
+
+    def _draw_confidence_intervals(self, ax, data, orient, line_color,
+                                   line_alpha, line_capstyle, err_kws):
+        """Draw confidence intervals using the configured error style."""
+        if self.err_style == "band":
+            self._draw_error_bands(ax, data, orient, line_color, err_kws)
+        elif self.err_style == "bars":
+            self._draw_error_bars(ax, data, orient, line_color, line_alpha,
+                                  line_capstyle, err_kws)
+
+    def _plot_semantic_subset(self, ax, sub_vars, sub_data, kws, agg,
+                              orient, err_kws):
+        """Plot a single semantic subset including lines and error intervals."""
+        # Sort data if needed
+        sub_data = self._sort_data(sub_data)
+
+        # Aggregate data
+        sub_data = self._aggregate_data(sub_data, agg, orient)
+
+        # Apply inverse axis scaling
+        sub_data = self._apply_inverse_transform(ax, sub_data)
+
+        # Draw the main line(s)
+        lines = self._draw_main_lines(ax, sub_data, kws, sub_vars)
+
+        # Apply semantic mappings to line attributes
+        self._apply_line_attributes(lines, sub_vars)
+
+        # Get line properties for error drawing
+        line_color, line_alpha, line_capstyle = self._get_line_properties(lines)
+
+        # Draw confidence intervals if applicable
+        if self.estimator is not None and self.errorbar is not None:
+            self._draw_confidence_intervals(
+                ax, sub_data, orient, line_color, line_alpha,
+                line_capstyle, err_kws
+            )
+
+    def plot(self, ax, kws):
+        """Draw the line plot onto an axes, passing matplotlib kwargs."""
+        # Set up default line kwargs
+        kws = self._get_plot_kwargs(ax, kws, mpl.lines.Line2D)
+        kws.setdefault("markeredgewidth", 0.75)
+        kws.setdefault("markeredgecolor", "w")
+
+        # Validate and configure error style
+        err_kws = self._validate_err_style()
+
+        # Create aggregator
+        agg = self._create_aggregator()
+
+        # Validate orientation
+        orient = self.orient
+        self._validate_orient()
+
+        # Loop over semantic subsets and plot each
         grouping_vars = "hue", "size", "style"
         for sub_vars, sub_data in self.iter_data(grouping_vars, from_comp_data=True):
-
-            if self.sort:
-                sort_vars = ["units", orient, other]
-                sort_cols = [var for var in sort_vars if var in self.variables]
-                sub_data = sub_data.sort_values(sort_cols)
-
-            if (
-                self.estimator is not None
-                and sub_data[orient].value_counts().max() > 1
-            ):
-                if "units" in self.variables:
-                    # TODO eventually relax this constraint
-                    err = "estimator must be None when specifying units"
-                    raise ValueError(err)
-                grouped = sub_data.groupby(orient, sort=self.sort)
-                # Could pass as_index=False instead of reset_index,
-                # but that fails on a corner case with older pandas.
-                sub_data = (
-                    grouped
-                    .apply(agg, other, **groupby_apply_include_groups(False))
-                    .reset_index()
-                )
-            else:
-                sub_data[f"{other}min"] = np.nan
-                sub_data[f"{other}max"] = np.nan
-
-            # Apply inverse axis scaling
-            for var in "xy":
-                _, inv = _get_transform_functions(ax, var)
-                for col in sub_data.filter(regex=f"^{var}"):
-                    sub_data[col] = inv(sub_data[col])
-
-            # --- Draw the main line(s)
-
-            if "units" in self.variables:   # XXX why not add to grouping variables?
-                lines = []
-                for _, unit_data in sub_data.groupby("units"):
-                    lines.extend(ax.plot(unit_data["x"], unit_data["y"], **kws))
-            else:
-                lines = ax.plot(sub_data["x"], sub_data["y"], **kws)
-
-            for line in lines:
-
-                if "hue" in sub_vars:
-                    line.set_color(self._hue_map(sub_vars["hue"]))
-
-                if "size" in sub_vars:
-                    line.set_linewidth(self._size_map(sub_vars["size"]))
-
-                if "style" in sub_vars:
-                    attributes = self._style_map(sub_vars["style"])
-                    if "dashes" in attributes:
-                        line.set_dashes(attributes["dashes"])
-                    if "marker" in attributes:
-                        line.set_marker(attributes["marker"])
-
-            line_color = line.get_color()
-            line_alpha = line.get_alpha()
-            line_capstyle = line.get_solid_capstyle()
-
-            # --- Draw the confidence intervals
-
-            if self.estimator is not None and self.errorbar is not None:
-
-                # TODO handling of orientation will need to happen here
-
-                if self.err_style == "band":
-
-                    func = {"x": ax.fill_between, "y": ax.fill_betweenx}[orient]
-                    func(
-                        sub_data[orient],
-                        sub_data[f"{other}min"], sub_data[f"{other}max"],
-                        color=line_color, **err_kws
-                    )
-
-                elif self.err_style == "bars":
-
-                    error_param = {
-                        f"{other}err": (
-                            sub_data[other] - sub_data[f"{other}min"],
-                            sub_data[f"{other}max"] - sub_data[other],
-                        )
-                    }
-                    ebars = ax.errorbar(
-                        sub_data["x"], sub_data["y"], **error_param,
-                        linestyle="", color=line_color, alpha=line_alpha,
-                        **err_kws
-                    )
-
-                    # Set the capstyle properly on the error bars
-                    for obj in ebars.get_children():
-                        if isinstance(obj, mpl.collections.LineCollection):
-                            obj.set_capstyle(line_capstyle)
+            self._plot_semantic_subset(
+                ax, sub_vars, sub_data, kws, agg, orient, err_kws
+            )
 
         # Finalize the axes details
         self._add_axis_labels(ax)
-        if self.legend:
-            legend_artist = partial(mpl.lines.Line2D, xdata=[], ydata=[])
-            attrs = {"hue": "color", "size": "linewidth", "style": None}
-            self.add_legend_data(ax, legend_artist, kws, attrs)
-            handles, _ = ax.get_legend_handles_labels()
-            if handles:
-                legend = ax.legend(title=self.legend_title)
-                adjust_legend_subtitles(legend)
+        legend_artist = partial(mpl.lines.Line2D, xdata=[], ydata=[])
+        attrs = {"hue": "color", "size": "linewidth", "style": None}
+        self._add_legend(ax, legend_artist, kws, attrs)
 
 
 class _ScatterPlotter(_RelationalPlotter):
+    """Plotter for drawing scatter plots with semantic mappings."""
 
     _legend_attributes = ["color", "s", "marker"]
 
     def __init__(self, *, data=None, variables={}, legend=None):
-
         # TODO this is messy, we want the mapping to be agnostic about
         # the kind of plot to draw, but for the time being we need to set
         # this information so the SizeMapping can use it
@@ -397,26 +463,26 @@ class _ScatterPlotter(_RelationalPlotter):
 
         self.legend = legend
 
-    def plot(self, ax, kws):
-
-        # --- Determine the visual attributes of the plot
-
+    def _prepare_data(self):
+        """Prepare and validate data for plotting."""
         data = self.comp_data.dropna()
-        if data.empty:
-            return
+        return data
 
-        kws = normalize_kwargs(kws, mpl.collections.PathCollection)
-
-        # Define the vectors of x and y positions
+    def _get_coordinate_vectors(self, data):
+        """Extract x and y coordinate vectors from data."""
         empty = np.full(len(data), np.nan)
         x = data.get("x", empty)
         y = data.get("y", empty)
+        return x, y
 
-        # Apply inverse scaling to the coordinate variables
+    def _apply_coordinate_transform(self, ax, x, y):
+        """Apply inverse scaling to coordinate variables."""
         _, inv_x = _get_transform_functions(ax, "x")
         _, inv_y = _get_transform_functions(ax, "y")
-        x, y = inv_x(x), inv_y(y)
+        return inv_x(x), inv_y(y)
 
+    def _configure_marker_defaults(self, kws):
+        """Configure default marker settings based on style mapping."""
         if "style" in self.variables:
             # Use a representative marker so scatter sets the edgecolor
             # properly for line art markers. We currently enforce either
@@ -429,16 +495,18 @@ class _ScatterPlotter(_RelationalPlotter):
         # See https://github.com/matplotlib/matplotlib/issues/17849 for context
         m = kws.get("marker", mpl.rcParams.get("marker", "o"))
         if not isinstance(m, mpl.markers.MarkerStyle):
-            # TODO in more recent matplotlib (which?) can pass a MarkerStyle here
             m = mpl.markers.MarkerStyle(m)
         if m.is_filled():
             kws.setdefault("edgecolor", "w")
 
-        # Draw the scatter plot
-        points = ax.scatter(x=x, y=y, **kws)
+        return kws
 
-        # Apply the mapping from semantic variables to artist attributes
+    def _draw_scatter(self, ax, x, y, kws):
+        """Draw the scatter plot with the given coordinates and kwargs."""
+        return ax.scatter(x=x, y=y, **kws)
 
+    def _apply_semantic_mappings(self, points, data):
+        """Apply semantic variable mappings to scatter plot attributes."""
         if "hue" in self.variables:
             points.set_facecolors(self._hue_map(data["hue"]))
 
@@ -446,26 +514,49 @@ class _ScatterPlotter(_RelationalPlotter):
             points.set_sizes(self._size_map(data["size"]))
 
         if "style" in self.variables:
-            p = [self._style_map(val, "path") for val in data["style"]]
-            points.set_paths(p)
+            paths = [self._style_map(val, "path") for val in data["style"]]
+            points.set_paths(paths)
 
-        # Apply dependent default attributes
-
+    def _apply_dependent_defaults(self, points, kws):
+        """Apply dependent default attributes like linewidth."""
         if "linewidth" not in kws:
             sizes = points.get_sizes()
             linewidth = .08 * np.sqrt(np.percentile(sizes, 10))
             points.set_linewidths(linewidth)
             kws["linewidth"] = linewidth
 
+    def plot(self, ax, kws):
+        """Draw the scatter plot onto an axes, passing matplotlib kwargs."""
+        # Prepare data
+        data = self._prepare_data()
+        if data.empty:
+            return
+
+        # Normalize kwargs
+        kws = self._get_plot_kwargs(ax, kws, mpl.collections.PathCollection)
+
+        # Get coordinate vectors
+        x, y = self._get_coordinate_vectors(data)
+
+        # Apply coordinate transform
+        x, y = self._apply_coordinate_transform(ax, x, y)
+
+        # Configure marker defaults
+        kws = self._configure_marker_defaults(kws)
+
+        # Draw the scatter plot
+        points = self._draw_scatter(ax, x, y, kws)
+
+        # Apply semantic mappings
+        self._apply_semantic_mappings(points, data)
+
+        # Apply dependent defaults
+        self._apply_dependent_defaults(points, kws)
+
         # Finalize the axes details
         self._add_axis_labels(ax)
-        if self.legend:
-            attrs = {"hue": "color", "size": "s", "style": None}
-            self.add_legend_data(ax, _scatter_legend_artist, kws, attrs)
-            handles, _ = ax.get_legend_handles_labels()
-            if handles:
-                legend = ax.legend(title=self.legend_title)
-                adjust_legend_subtitles(legend)
+        attrs = {"hue": "color", "size": "s", "style": None}
+        self._add_legend(ax, _scatter_legend_artist, kws, attrs)
 
 
 def lineplot(
